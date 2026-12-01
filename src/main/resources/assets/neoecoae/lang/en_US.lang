@@ -1556,6 +1556,7 @@ gui.neoecoae.crafting_status.destination_full=Destination container capacity ins
 gui.neoecoae.crafting_status.pattern_unavailable=Pattern changed or unavailable
 gui.neoecoae.crafting_status.pattern_unavailable_help=Restore the original pattern and settings, or cancel and replan the order.
 gui.neoecoae.crafting_status.dispatch.single_copy=Single-copy dispatch
+gui.neoecoae.crafting_status.dispatch.blocking_mode=Single-copy dispatch: blocking mode
 gui.neoecoae.crafting_status.dispatch.crafting_lock=Single-copy dispatch: crafting lock
 gui.neoecoae.crafting_status.dispatch.optimization_disabled=Single-copy dispatch: interface optimization disabled
 gui.neoecoae.crafting_status.dispatch.batch_size_unavailable=Single-copy dispatch: batch size unavailable

@@ -193,6 +193,7 @@ final class ECOVanillaCraftingExecutor {
             final ECOExecutionTaskProgress progress = craftingEntry.getValue();
 
             if (progress.value <= 0 || !(pattern instanceof NativePatternDetails)) {
+                job.clearScheduledReason(pattern);
                 if (pattern instanceof NativePatternDetails)
                     parallelismProvider.remove(((NativePatternDetails) pattern).nativeDetails());
                 craftingTaskIterator.remove();
@@ -200,11 +201,13 @@ final class ECOVanillaCraftingExecutor {
             }
             // A step the player explicitly paused from the ECO status page; never set automatically.
             if (job.isProcessingStepStopped(pattern)) {
+                job.clearScheduledReason(pattern);
                 craftingTaskIterator.remove();
                 continue;
             }
 
             final ICraftingPatternDetails details = ((NativePatternDetails) pattern).nativeDetails();
+            appeng.util.ScheduledReason sr = null;
             List<ICraftingMedium> mediumsList = mediums.of(details);
             Map<ICraftingMedium, NativePatternDetails> rebound = java.util.Collections.emptyMap();
             if (mediumsList.isEmpty() && !details.isCraftable() && service != null) {
@@ -221,6 +224,7 @@ final class ECOVanillaCraftingExecutor {
             final List<IAEStack<?>> condensedInputs = getExpandedCondensedInputs(details, cc);
             // Native AE2 throws here; a broken tunnel must stall only its own task instead of the server tick.
             if (condensedInputs == null || !canCraft(details, condensedInputs, world)) {
+                job.setScheduledReason(pattern, appeng.util.ScheduledReason.NOT_ENOUGH_INGREDIENTS);
                 craftingTaskIterator.remove(); // No need to revisit this task on next executeCrafting this tick
                 continue;
             }
@@ -256,6 +260,7 @@ final class ECOVanillaCraftingExecutor {
 
                     if (medium.isBusy()) {
                         knownBusyMediums.add(medium);
+                        sr = medium.getScheduledReason();
                         continue;
                     }
 
@@ -283,6 +288,7 @@ final class ECOVanillaCraftingExecutor {
                                     false);
                             }
                             progress.accept(accepted);
+                            job.clearScheduledReason(pattern);
                             host.markCpuDirty();
                             ProgrammableHatchCrafting.completeAcceptedPush(medium);
                             if (host.getJob() != job) return;
@@ -364,6 +370,7 @@ final class ECOVanillaCraftingExecutor {
                         somethingChanged = true;
                         remainingOperations--;
                         pushedPattern = true;
+                        job.clearScheduledReason(pattern);
                         // Read-only side record for the status page; native push semantics are unchanged.
                         host.getProcessingMonitor()
                             .dispatchedNative(job.link.getCraftingID(), medium, details);
@@ -434,9 +441,12 @@ final class ECOVanillaCraftingExecutor {
 
                         final List<IAEStack<?>> condensedInputsForRetry = getExpandedCondensedInputs(details, cc);
                         if (condensedInputsForRetry == null || !canCraft(details, condensedInputsForRetry, world)) {
+                            sr = appeng.util.ScheduledReason.NOT_ENOUGH_INGREDIENTS;
                             break;
                         }
                     }
+
+                    sr = medium.getScheduledReason();
                 }
                 if (craftingInventory != null) {
                     // No suitable craftingInventory was found,
@@ -446,6 +456,10 @@ final class ECOVanillaCraftingExecutor {
             } while (didPatternCraft);
 
             if (mediumListCheck != null) parallelismProvider.put(details, mediumListCheck);
+
+            if (progress.value > 0 && sr != null && sr != appeng.util.ScheduledReason.UNDEFINED) {
+                job.setScheduledReason(pattern, sr);
+            }
 
             if (!pushedPattern) {
                 // If in all mediums no pattern was pushed,

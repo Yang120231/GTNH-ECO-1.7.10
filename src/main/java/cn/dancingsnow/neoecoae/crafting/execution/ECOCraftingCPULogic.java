@@ -854,6 +854,10 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
         return view.getPendingOutputs(template);
     }
 
+    public appeng.util.ScheduledReason getScheduledReason(AEKey template) {
+        return view.getScheduledReason(template);
+    }
+
     /** Adds every positive pending output in one pass. */
     public void collectPendingOutputs(KeyCounter out) {
         view.collectPendingOutputs(out);

@@ -234,6 +234,12 @@ public final class ECOCraftingNativeRuntime implements NativeECOCpuRuntime {
         return Math.max(0L, amount);
     }
 
+    @Override
+    public appeng.util.ScheduledReason scheduledReason(AEKey key) {
+        return cpu.getLogic()
+            .getScheduledReason(key);
+    }
+
     private static void addPositive(KeyCounter out, KeyCounter source) {
         for (var entry : source) {
             if (entry.getLongValue() > 0) out.add(entry.getKey(), entry.getLongValue());

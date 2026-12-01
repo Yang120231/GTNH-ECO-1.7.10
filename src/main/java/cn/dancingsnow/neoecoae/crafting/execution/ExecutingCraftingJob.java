@@ -123,6 +123,45 @@ public class ExecutingCraftingJob {
     boolean suspended;
     private final java.util.Set<IPatternDetails> unavailableProcessingPatterns = new java.util.HashSet<>();
     private final Map<AEKey, String> singleProcessingReasons = new HashMap<>();
+    private final Map<IPatternDetails, appeng.util.ScheduledReason> scheduledReasons = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
+    private final CraftingDifferenceListener differenceListener;
+
+    void setScheduledReason(IPatternDetails pattern, @Nullable appeng.util.ScheduledReason reason) {
+        if (pattern == null) return;
+        if (reason == null || reason == appeng.util.ScheduledReason.UNDEFINED) {
+            clearScheduledReason(pattern);
+            return;
+        }
+        var previous = scheduledReasons.put(pattern, reason);
+        if (previous != reason) notifyScheduledReasonChange(pattern);
+    }
+
+    void clearScheduledReason(IPatternDetails pattern) {
+        if (pattern != null && scheduledReasons.remove(pattern) != null) notifyScheduledReasonChange(pattern);
+    }
+
+    private void notifyScheduledReasonChange(IPatternDetails pattern) {
+        if (differenceListener == null) return;
+        for (var output : pattern.getOutputs()) {
+            if (output.amount() > 0 && output.what() != null) differenceListener.onCraftingDifference(output.what());
+        }
+    }
+
+    appeng.util.ScheduledReason scheduledReason(AEKey output) {
+        if (output == null || scheduledReasons.isEmpty()) return appeng.util.ScheduledReason.UNDEFINED;
+        for (var entry : tasks.entrySet()) {
+            var progress = entry.getValue();
+            if (progress == null || progress.remainingExact()
+                .signum() <= 0) continue;
+            var reason = scheduledReasons.get(entry.getKey());
+            if (reason == null || reason == appeng.util.ScheduledReason.UNDEFINED) continue;
+            for (var result : entry.getKey()
+                .getOutputs()) {
+                if (output.equals(result.what())) return reason;
+            }
+        }
+        return appeng.util.ScheduledReason.UNDEFINED;
+    }
 
     void recordSingleProcessingReason(IPatternDetails pattern, String reason) {
         if (reason == null || reason.isEmpty()) return;
@@ -179,6 +218,7 @@ public class ExecutingCraftingJob {
         this.exactOrder = plan instanceof cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan;
         this.vanillaExecution = plan instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingPlan nativePlan
             && nativePlan.vanillaExecution();
+        this.differenceListener = postCraftingDifference;
         this.waitingFor = createWaitingInventory(exactOrder, postCraftingDifference);
 
         // Fill waiting for and tasks
@@ -279,6 +319,7 @@ public class ExecutingCraftingJob {
             if (id != null) fuzzyItems.add(id);
         }
         this.fuzzyPlanningItemIds = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(fuzzyItems);
+        this.differenceListener = postCraftingDifference;
         this.waitingFor = createWaitingInventory(exactOrder, postCraftingDifference);
         this.waitingFor.readFromNBT(data.getList(NBT_WAITING_FOR, Tag.TAG_COMPOUND), registries);
         for (var tag : data.getList(NBT_BATCHED_OUTPUTS, Tag.TAG_COMPOUND)) {

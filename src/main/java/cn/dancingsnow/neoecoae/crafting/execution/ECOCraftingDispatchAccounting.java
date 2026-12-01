@@ -56,6 +56,7 @@ final class ECOCraftingDispatchAccounting {
             .forEach((key, amount) -> job.timeTracker.addMaxItems(amount, key.getType()));
         job.tasks.get(request.pattern())
             .accept(batch.craftCount());
+        job.clearScheduledReason(request.pattern());
         if (job.executionRuntime != null)
             job.executionRuntime.onAcceptedExact(request.candidate(), batch.craftCount(), request.inputs());
         if (batch.craftCount()
@@ -108,6 +109,7 @@ final class ECOCraftingDispatchAccounting {
 
         job.tasks.get(request.pattern())
             .accept(result.acceptedCrafts());
+        job.clearScheduledReason(request.pattern());
         if (job.executionRuntime != null) {
             job.executionRuntime.onAccepted(request.candidate(), result.acceptedCrafts(), request.inputs());
         }

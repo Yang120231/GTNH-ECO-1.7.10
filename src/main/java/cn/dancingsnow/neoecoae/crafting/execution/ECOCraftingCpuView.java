@@ -47,6 +47,11 @@ final class ECOCraftingCpuView {
         return pendingOutputs().get(template);
     }
 
+    appeng.util.ScheduledReason getScheduledReason(AEKey template) {
+        var job = host.getJob();
+        return job == null || template == null ? appeng.util.ScheduledReason.UNDEFINED : job.scheduledReason(template);
+    }
+
     /** Copies every positive pending output, aggregated once instead of rescanning tasks per key. */
     void collectPendingOutputs(KeyCounter out) {
         for (var entry : pendingOutputs()) {

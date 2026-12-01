@@ -82,6 +82,10 @@ public interface NativeECOCpuRuntime extends ECOCraftingOutputRouter {
     /** Single-key status amount; must not rebuild the full item projection per query. */
     long getItemAmount(AEKey key, CraftingItemList which);
 
+    default appeng.util.ScheduledReason scheduledReason(AEKey key) {
+        return appeng.util.ScheduledReason.UNDEFINED;
+    }
+
     ECOPlannerOptions planningOptions();
 
     boolean ownsJob(UUID jobId);

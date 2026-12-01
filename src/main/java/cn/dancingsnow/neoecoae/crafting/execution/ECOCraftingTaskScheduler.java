@@ -144,6 +144,7 @@ final class ECOCraftingTaskScheduler {
 
         var progress = current.tasks.get(candidate.pattern());
         if (progress == null || progress.value <= 0L) {
+            current.clearScheduledReason(candidate.pattern());
             providerCursor.forget(candidate.pattern());
             releasePreferredPattern(candidate.pattern());
             return CandidateOutcome.SKIPPED;
@@ -159,6 +160,7 @@ final class ECOCraftingTaskScheduler {
         if (pattern instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.TemporaryCraftingOrder.Pattern)
             return CandidateOutcome.SKIPPED;
         if (current.isProcessingStepStopped(pattern)) {
+            current.clearScheduledReason(pattern);
             releasePreferredPattern(pattern);
             if (candidate.blocksOrderedPhase()) blockedOrderedPhases.set(candidate.phaseIndex());
             return CandidateOutcome.SKIPPED;
@@ -194,6 +196,7 @@ final class ECOCraftingTaskScheduler {
 
         // An exhausted ordinary budget pauses priority instead of ending it.
         boolean[] providerEligibility = new boolean[2];
+        appeng.util.ScheduledReason[] busyReason = { null };
         var providers = providerCursor.availableProviders(
             pattern,
             () -> providerSupplier.apply(pattern),
@@ -203,9 +206,19 @@ final class ECOCraftingTaskScheduler {
                 providerEligibility[eligible ? 0 : 1] = true;
                 return eligible;
             },
-            (providerCandidate, busy) -> ECOCraftingDispatchPolicyRegistry
-                .isProviderAvailable(cpuContext, providerCandidate, busy));
+            (providerCandidate, busy) -> {
+                boolean available = ECOCraftingDispatchPolicyRegistry
+                    .isProviderAvailable(cpuContext, providerCandidate, busy);
+                if (!available && busy
+                    && busyReason[0] == null
+                    && providerCandidate instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeCraftingProvider nativeProvider) {
+                    var reason = nativeProvider.scheduledReason();
+                    if (reason != appeng.util.ScheduledReason.UNDEFINED) busyReason[0] = reason;
+                }
+                return available;
+            });
         if (!providers.hasNext()) {
+            if (busyReason[0] != null) current.setScheduledReason(pattern, busyReason[0]);
             if (providerEligibility[0] || !providerEligibility[1]) releasePreferredPattern(pattern);
             if (candidate.blocksOrderedPhase()) blockedOrderedPhases.set(candidate.phaseIndex());
             return CandidateOutcome.SKIPPED;
@@ -236,6 +249,7 @@ final class ECOCraftingTaskScheduler {
             remainders,
             remainderCache);
         if (inputs == null) {
+            current.setScheduledReason(pattern, appeng.util.ScheduledReason.NOT_ENOUGH_INGREDIENTS);
             releasePreferredPattern(pattern);
             if (failedCandidateKey != null) {
                 boolean stable = physicalGenerationBeforeResolve == physicalInsertGeneration
@@ -295,6 +309,8 @@ final class ECOCraftingTaskScheduler {
             if (failedCandidateKey != null) missingInputFailures.remove(failedCandidateKey);
             return new CandidateOutcome(acceptedCrafts, true, false);
         }
+        var rejectedReason = dispatch.scheduledReason() != null ? dispatch.scheduledReason() : busyReason[0];
+        if (rejectedReason != null) current.setScheduledReason(pattern, rejectedReason);
         if (providerAttempts[0] > 0) releasePreferredPattern(pattern);
         if (candidate.blocksOrderedPhase()) blockedOrderedPhases.set(candidate.phaseIndex());
         return CandidateOutcome.SKIPPED;

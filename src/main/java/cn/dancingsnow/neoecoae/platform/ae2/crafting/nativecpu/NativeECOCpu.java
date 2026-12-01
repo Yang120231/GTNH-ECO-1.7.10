@@ -390,6 +390,13 @@ public final class NativeECOCpu extends CraftingCPUCluster
     }
 
     @Override
+    public appeng.util.ScheduledReason getScheduledReason(IAEStack<?> is) {
+        if (is == null) return appeng.util.ScheduledReason.UNDEFINED;
+        AEKey key = AEKey.fromNative(is);
+        return key == null ? appeng.util.ScheduledReason.UNDEFINED : runtime.scheduledReason(key);
+    }
+
+    @Override
     public ICraftingLink submitJob(IGrid grid, ICraftingJob job, BaseActionSource source,
         ICraftingRequester requester) {
         if (job != null && !job.isSimulation() && !(job instanceof NativeECOCraftingJob)) {

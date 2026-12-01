@@ -109,6 +109,7 @@ final class ECOCraftingProviderDispatcher {
 
         long remainingCrafts = request.allowedCrafts();
         long totalAccepted = 0L;
+        appeng.util.ScheduledReason rejectedReason = null;
         boolean firstProvider = true;
         while (true) {
             if (providers != traversal && !firstProvider && !budget.hasTime()) break;
@@ -199,6 +200,10 @@ final class ECOCraftingProviderDispatcher {
                     if (liveRequest.job().suspended || owner.getJob() != liveRequest.job()) {
                         break;
                     }
+                    if (provider instanceof NativeCraftingProvider nativeProvider) {
+                        var reason = nativeProvider.scheduledReason();
+                        if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
+                    }
                     // Refused because the target is occupied or locked: a one-copy push would be refused too.
                     if (budget.tick() < feedback.nextFallbackTick || !budget.hasTime()) continue;
                 }
@@ -285,8 +290,14 @@ final class ECOCraftingProviderDispatcher {
                 throw failure;
             }
             if (admission.status() != ECOBatchAdmission.Status.ACCEPTED) {
-                if (submitted[0]) feedback.singles
-                    .rejectedSingle(blocking || ECOProcessingPatternDispatcher.temporarilyUnavailable(provider));
+                if (submitted[0]) {
+                    feedback.singles
+                        .rejectedSingle(blocking || ECOProcessingPatternDispatcher.temporarilyUnavailable(provider));
+                    if (provider instanceof NativeCraftingProvider nativeProvider) {
+                        var reason = nativeProvider.scheduledReason();
+                        if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
+                    }
+                }
                 continue;
             }
             try {
@@ -295,7 +306,8 @@ final class ECOCraftingProviderDispatcher {
                     ECOCraftingDispatchResult.single(liveRequest.outputs(), liveRequest.remainders()),
                     () -> feedback.singles.acceptedSingle(
                         !(provider instanceof NativeCraftingProvider nativeProvider)
-                            || nativeProvider.isScaledProcessingFullyInserted()),
+                            || (!nativeProvider.isSinglePushPerVisit()
+                                && nativeProvider.isScaledProcessingFullyInserted())),
                     provider);
             } catch (RuntimeException failure) {
                 accounting.failPermanently(liveRequest, "POST_ACCEPT_ORDINARY_ACCOUNTING_FAILURE");
@@ -314,7 +326,7 @@ final class ECOCraftingProviderDispatcher {
             return Result.accepted(1L, false);
         }
 
-        return totalAccepted > 0L ? Result.accepted(totalAccepted, true) : Result.none();
+        return totalAccepted > 0L ? Result.accepted(totalAccepted, true) : Result.none(rejectedReason);
     }
 
     /**
@@ -399,14 +411,19 @@ final class ECOCraftingProviderDispatcher {
     }
 
     @com.github.bsideup.jabel.Desugar
-    record Result(long acceptedCrafts, boolean accepted, boolean fastPath) {
+    record Result(long acceptedCrafts, boolean accepted, boolean fastPath,
+        @Nullable appeng.util.ScheduledReason scheduledReason) {
 
         static Result accepted(long count, boolean fastPath) {
-            return new Result(count, true, fastPath);
+            return new Result(count, true, fastPath, null);
         }
 
         static Result none() {
-            return new Result(0L, false, false);
+            return new Result(0L, false, false, null);
+        }
+
+        static Result none(@Nullable appeng.util.ScheduledReason scheduledReason) {
+            return new Result(0L, false, false, scheduledReason);
         }
     }
 }

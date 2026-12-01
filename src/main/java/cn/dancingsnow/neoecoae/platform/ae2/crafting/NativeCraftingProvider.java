@@ -200,6 +200,7 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
             if (assemblerBatchRejected || access.setter() == null || access.getter() == null)
                 return "batch_size_unavailable";
         }
+        if (isSinglePushPerVisit()) return "blocking_mode";
         return medium instanceof DualityInterface duality ? interfaceSingleCopyReason(duality) : null;
     }
 
@@ -255,6 +256,7 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
     /** Shared by both planners; the query must see the pattern published by this particular medium. */
     public static boolean supportsCountedBatch(ICraftingMedium medium, NativePatternDetails pattern) {
         boolean linear = pattern.supportsPushInputsToExternalInventory();
+        if (medium.getBlockingMode() == ICraftingMedium.BlockingMode.BLOCKING) return false;
         if (medium instanceof ECOCountedCraftingMedium counted) {
             if (!linear || pattern.getInputs().length == 0
                 || pattern.getOutputs()
@@ -314,10 +316,10 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
     }
 
     /**
-     * The medium's own pushPattern decides whether the target is empty; ECO only sizes the single push.
+     * Plain blocking accepts only one recipe set per empty target; smart blocking keeps accepting the same pattern.
      */
     public boolean allowsScaledWhileBlocking() {
-        return supportsScaledProcessing();
+        return !isSinglePushPerVisit() && supportsScaledProcessing();
     }
 
     /** Plain blocking accepts one push per empty target; smart blocking keeps accepting the same pattern. */
@@ -325,9 +327,14 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
         return medium.getBlockingMode() == ICraftingMedium.BlockingMode.BLOCKING;
     }
 
+    public appeng.util.ScheduledReason scheduledReason() {
+        var reason = medium.getScheduledReason();
+        return reason == null ? appeng.util.ScheduledReason.UNDEFINED : reason;
+    }
+
     /** Does the native rejection describe a transient blocker rather than the size of the offer? */
     public boolean wasRejectedByBlocking() {
-        var reason = medium.getScheduledReason();
+        var reason = scheduledReason();
         return reason == appeng.util.ScheduledReason.BLOCKING_MODE || reason == appeng.util.ScheduledReason.LOCK_MODE
             || reason == appeng.util.ScheduledReason.SOMETHING_STUCK
             || reason == appeng.util.ScheduledReason.NO_TARGET

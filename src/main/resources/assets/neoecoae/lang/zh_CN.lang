@@ -1556,6 +1556,7 @@ gui.neoecoae.crafting_status.destination_full=对应容器容量不足！
 gui.neoecoae.crafting_status.pattern_unavailable=样板已变更或不可用
 gui.neoecoae.crafting_status.pattern_unavailable_help=恢复原样板和设置可继续，也可取消订单后重新规划。
 gui.neoecoae.crafting_status.dispatch.single_copy=单份投料
+gui.neoecoae.crafting_status.dispatch.blocking_mode=单份投料：接口已启用阻挡模式
 gui.neoecoae.crafting_status.dispatch.crafting_lock=单份投料：接口已配置合成锁定
 gui.neoecoae.crafting_status.dispatch.optimization_disabled=单份投料：接口已禁用样板优化
 gui.neoecoae.crafting_status.dispatch.batch_size_unavailable=单份投料：批量份数接口不可用
