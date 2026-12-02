@@ -9,16 +9,22 @@ import cn.dancingsnow.neoecoae.crafting.planner.result.PlanningStatus;
 /** Submission allow-list: diagnostic shells never become execution plans. */
 public final class ECOBigOrderAdmission {
 
+    private static final BigInteger EXTRACTION_LIMIT = BigInteger.valueOf(Long.MAX_VALUE);
+
     private ECOBigOrderAdmission() {}
 
     /** Check current access without narrowing a parent's exact reservation to long. */
     public static boolean hasStoredAmount(BigInteger required, boolean unbounded, LongUnaryOperator simulate) {
-        if (required.signum() <= 0) return true;
-        BigInteger limit = BigInteger.valueOf(Long.MAX_VALUE);
-        if (!unbounded && required.compareTo(limit) > 0) return false;
-        long probe = required.min(limit)
+        return (unbounded || required.compareTo(EXTRACTION_LIMIT) <= 0)
+            && storedShortfall(required, unbounded, simulate).signum() == 0;
+    }
+
+    public static BigInteger storedShortfall(BigInteger required, boolean unbounded, LongUnaryOperator simulate) {
+        if (required.signum() <= 0) return BigInteger.ZERO;
+        long probe = required.min(EXTRACTION_LIMIT)
             .longValueExact();
-        return simulate.applyAsLong(probe) >= probe;
+        long available = Math.max(0L, Math.min(probe, simulate.applyAsLong(probe)));
+        return unbounded && available == probe ? BigInteger.ZERO : required.subtract(BigInteger.valueOf(available));
     }
 
     public static boolean allows(PlanningStatus status, boolean forced) {

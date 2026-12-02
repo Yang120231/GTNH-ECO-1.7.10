@@ -312,7 +312,8 @@ public final class JointRouteOptimizer {
             }
         }
         if (state == null || !state.executionAmountIssues()
-            .isEmpty() || ECOPlanMaterialValidator.firstDeficit(state, network.goal(), amount, null, network) != null)
+            .isEmpty()
+            || ECOPlanMaterialValidator.firstDeficit(state, network.goal(), amount, inventory, network) != null)
             return null;
         state.executionProvenance()
             .requireComplete();
@@ -566,7 +567,8 @@ public final class JointRouteOptimizer {
         demand.forEach(
             (key, count) -> state.bytes = state.bytes.add(PlannerAmount.stackBytes(count, key.getAmountPerByte())));
         if (!state.executionAmountIssues()
-            .isEmpty() || ECOPlanMaterialValidator.firstDeficit(state, network.goal(), amount, stock, network) != null)
+            .isEmpty()
+            || ECOPlanMaterialValidator.firstDeficit(state, network.goal(), amount, inventory, network) != null)
             return null;
         state.executionProvenance()
             .requireComplete();

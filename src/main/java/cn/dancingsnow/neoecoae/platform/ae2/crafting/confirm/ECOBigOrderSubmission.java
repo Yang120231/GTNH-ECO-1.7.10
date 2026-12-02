@@ -25,6 +25,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpu;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpuSelection;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
+import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 
 /**
  * Server half of 1.21's big-order start ({@code CraftConfirmMenuMixin.neoecoae$startBigOrder}): the confirmed ECO
@@ -41,11 +42,20 @@ final class ECOBigOrderSubmission {
         final ECOCraftConfirmError error;
         final String reason;
         final String detail;
+        final KeyCounter shortfall;
+        final boolean replanForStock;
 
         Rejection(ECOCraftConfirmError error, String reason, String detail) {
+            this(error, reason, detail, new KeyCounter(), false);
+        }
+
+        Rejection(ECOCraftConfirmError error, String reason, String detail, KeyCounter shortfall,
+            boolean replanForStock) {
             this.error = error;
             this.reason = reason;
             this.detail = detail;
+            this.shortfall = shortfall;
+            this.replanForStock = replanForStock;
         }
     }
 
@@ -113,16 +123,15 @@ final class ECOBigOrderSubmission {
             return new Rejection(ECOCraftConfirmError.INCOMPLETE_PLAN, "EXACT_ORDER_INVALID", String.valueOf(invalid));
         }
         if (submitted.successful()) return null;
-        String detail = submitted.missingIngredient() == null ? ""
-            : submitted.missingIngredient()
-                .what()
-                .getDisplayName() + " x"
-                + submitted.missingIngredient()
-                    .amount();
+        var missing = submitted.missingIngredient();
+        var shortfall = new KeyCounter();
+        if (missing != null) shortfall.set(missing.what(), missing.amount());
         return new Rejection(
             ECOCraftConfirmRules.submitError(submitted.errorCode()),
             "CPU_SUBMISSION_FAILED:" + submitted.errorCode(),
-            detail);
+            "",
+            shortfall,
+            !shortfall.isEmpty());
     }
 
     /** Check the very ledger the CPU will admit, including cycle reservations and the part beyond its long window. */
@@ -130,22 +139,32 @@ final class ECOBigOrderSubmission {
         var inventory = ECOPlannerInventory.capture(view);
         var storage = view.getStorageService()
             .getInventory();
+        var shortfall = new KeyCounter();
+        boolean replanForStock = false;
         for (var input : plan.usedItems()) {
             var key = input.getKey();
             BigInteger required = BigInteger.valueOf(input.getLongValue())
                 .add(
                     plan.deferredStock()
                         .getOrDefault(key, BigInteger.ZERO));
-            if (!ECOBigOrderAdmission.hasStoredAmount(
+            boolean unbounded = inventory.isUnbounded(key);
+            BigInteger missing = ECOBigOrderAdmission.storedShortfall(
                 required,
-                inventory.isUnbounded(key),
-                amount -> storage.extract(key, amount, Actionable.SIMULATE, action))) {
-                return new Rejection(
-                    ECOCraftConfirmError.MISSING_INGREDIENT,
-                    "MISSING_INGREDIENT",
-                    key.getDisplayName() + " x" + required);
+                unbounded,
+                amount -> storage.extract(key, amount, Actionable.SIMULATE, action));
+            if (missing.signum() > 0) {
+                shortfall.set(key, ECOExactCraftingPlan.bounded(missing));
+                long extractable = required.subtract(missing)
+                    .longValueExact();
+                replanForStock |= extractable < ECOExactCraftingPlan.bounded(required);
             }
         }
-        return null;
+        return shortfall.isEmpty() ? null
+            : new Rejection(
+                ECOCraftConfirmError.MISSING_INGREDIENT,
+                "MISSING_INGREDIENT",
+                "",
+                shortfall,
+                replanForStock);
     }
 }

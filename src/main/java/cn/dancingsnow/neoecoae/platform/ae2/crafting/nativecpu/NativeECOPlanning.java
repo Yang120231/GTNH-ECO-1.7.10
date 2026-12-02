@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
@@ -14,6 +15,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import net.minecraft.world.World;
+
+import org.jetbrains.annotations.Nullable;
 
 import appeng.api.config.Actionable;
 import appeng.api.config.CraftingMode;
@@ -29,15 +32,18 @@ import appeng.crafting.v2.CraftingJobV2;
 import cn.dancingsnow.neoecoae.api.me.planning.ECOPlannerOptions;
 import cn.dancingsnow.neoecoae.blocks.entity.ECOMachineInterfaceBlockEntity;
 import cn.dancingsnow.neoecoae.blocks.entity.computation.ECOComputationSystemBlockEntity;
+import cn.dancingsnow.neoecoae.crafting.planner.ECOPlannerInventory;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningService;
 import cn.dancingsnow.neoecoae.multiblock.cluster.NEComputationCluster;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CalculationStrategy;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingServiceView;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingPlan;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
+import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 import cn.dancingsnow.neoecoae.platform.network.ServerTasks;
 import cn.dancingsnow.neoecoae.platform.network.ServerThread;
 
@@ -46,6 +52,7 @@ import cn.dancingsnow.neoecoae.platform.network.ServerThread;
 public final class NativeECOPlanning {
 
     private static final int MAX_CATALOG_RETRIES = 8;
+    private static final int MAX_STOCK_REPLANS = 3;
     private static final Set<Pending> PENDING = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private NativeECOPlanning() {}
@@ -119,6 +126,11 @@ public final class NativeECOPlanning {
 
     public static Future<ICraftingJob> begin(World world, IGrid grid, BaseActionSource source, IAEStack<?> output,
         ICraftingCallback callback) {
+        return begin(world, grid, source, output, callback, Collections.emptySet());
+    }
+
+    public static Future<ICraftingJob> begin(World world, IGrid grid, BaseActionSource source, IAEStack<?> output,
+        ICraftingCallback callback, Set<AEKey> extractionChecks) {
         if (world == null || world.isRemote
             || grid == null
             || source == null
@@ -133,7 +145,8 @@ public final class NativeECOPlanning {
         var options = ECOPlannerOptions.from(host);
         if (NativePlannerRouting.routeToNative(grid, output, options.ignorePatternSubstitutions()))
             return new CraftingJobV2(world, grid, source, output, CraftingMode.STANDARD, callback).schedule();
-        Attempt attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options);
+        var checks = new LinkedHashSet<>(extractionChecks);
+        Attempt attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options, action, checks);
         Pending pending = new Pending(
             world,
             grid,
@@ -142,25 +155,25 @@ public final class NativeECOPlanning {
             output,
             key,
             attempt,
+            checks,
             callback,
             ServerTasks.captureSession());
         PENDING.add(pending);
         return pending;
     }
 
-    private static Attempt startEcoAttempt(World world, IGrid grid, AEKey key, long amount, ECOPlannerOptions options) {
+    private static Attempt startEcoAttempt(World world, IGrid grid, AEKey key, long amount, ECOPlannerOptions options,
+        IActionSource action, Set<AEKey> extractionChecks) {
         var view = GridView.of(grid);
-        MECraftingInventory snapshot = new MECraftingInventory();
-        for (var entry : view.getStorageService()
-            .getInventory()
-            .getAvailableStacks())
-            snapshot.injectItems(
-                entry.getKey()
-                    .toNative(entry.getLongValue()),
-                Actionable.MODULATE);
         var catalog = view.captureCraftingService(world);
+        var inventory = ECOPlannerInventory.capture(view, action, extractionChecks);
+        MECraftingInventory snapshot = new MECraftingInventory();
+        for (var entry : inventory.toKeyCounter()) snapshot.injectItems(
+            entry.getKey()
+                .toNative(entry.getLongValue()),
+            Actionable.MODULATE);
         var future = ECOPlanningService
-            .begin(view, catalog, key, amount, CalculationStrategy.REPORT_MISSING_ITEMS, options);
+            .begin(catalog, inventory, key, amount, CalculationStrategy.REPORT_MISSING_ITEMS, options);
         return new Attempt(future, snapshot, catalog, null, ServerThread.tick());
     }
 
@@ -232,15 +245,18 @@ public final class NativeECOPlanning {
         final IActionSource action;
         final IAEStack<?> output;
         final AEKey key;
+        final Set<AEKey> extractionChecks;
         final ICraftingCallback callback;
         final ServerTasks.Session session;
         private Attempt attempt;
-        private int retries;
+        private int catalogRetries;
+        private int stockReplans;
         /** Completing a worker attempt is not completing the job: only the server can validate and publish it. */
         private final CompletableFuture<ICraftingJob> result = new CompletableFuture<>();
 
         Pending(World world, IGrid grid, BaseActionSource actionSource, IActionSource action, IAEStack<?> output,
-            AEKey key, Attempt attempt, ICraftingCallback callback, ServerTasks.Session session) {
+            AEKey key, Attempt attempt, Set<AEKey> extractionChecks, ICraftingCallback callback,
+            ServerTasks.Session session) {
             this.world = world;
             this.grid = grid;
             this.actionSource = actionSource;
@@ -248,11 +264,16 @@ public final class NativeECOPlanning {
             this.output = output.copy();
             this.key = key;
             this.attempt = attempt;
+            this.extractionChecks = extractionChecks;
             this.callback = callback;
             this.session = session;
         }
 
         private NativeECOCraftingJob failedJob(String message) {
+            return failedJob(message, null);
+        }
+
+        private NativeECOCraftingJob failedJob(String message, @Nullable KeyCounter shortfall) {
             return new NativeECOCraftingJob(
                 null,
                 output,
@@ -261,21 +282,27 @@ public final class NativeECOPlanning {
                 world,
                 grid,
                 session,
-                attempt.catalog);
+                attempt.catalog,
+                extractionChecks,
+                shortfall);
         }
 
         boolean isWorldLoaded() {
             return net.minecraftforge.common.DimensionManager.getWorld(world.provider.dimensionId) == world;
         }
 
-        private void retryOnServerThread() {
-            retries++;
+        private void retryCatalogOnServerThread() {
+            catalogRetries++;
             var host = settings(grid, action);
-            if (host == null && retries < MAX_CATALOG_RETRIES) {
+            if (host == null && catalogRetries < MAX_CATALOG_RETRIES) {
                 // The computation cluster may be reforming; revisit this completed attempt on a later tick.
                 attempt = new Attempt(attempt.ecoFuture, attempt.snapshot, attempt.catalog, null, ServerThread.tick());
                 return;
             }
+            restartOnServerThread(host);
+        }
+
+        private void restartOnServerThread(@Nullable ECOComputationSystemBlockEntity host) {
             if (host == null || !host.isFastPlannerEnabled()) {
                 scheduleNativeFallback();
                 return;
@@ -285,7 +312,7 @@ public final class NativeECOPlanning {
                 scheduleNativeFallback();
             } else {
                 attempt.cancel(true);
-                attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options);
+                attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options, action, extractionChecks);
             }
         }
 
@@ -313,15 +340,25 @@ public final class NativeECOPlanning {
             return result.isDone();
         }
 
-        private void resolveOnServer(boolean retry) throws InterruptedException {
+        private void resolveOnServer(boolean retryCatalog) throws InterruptedException {
             try {
-                resolveOnServer(retry, 0L, null);
+                resolveOnServer(retryCatalog, 0L, null);
             } catch (TimeoutException impossible) {
                 throw new IllegalStateException("Untimed get threw TimeoutException", impossible);
             }
         }
 
-        private void resolveOnServer(boolean retry, long timeout, TimeUnit unit)
+        private void resolveOnServer(boolean retryCatalog, long timeout, @Nullable TimeUnit unit)
+            throws InterruptedException, TimeoutException {
+            boolean timed = unit != null;
+            long deadline = timed ? System.nanoTime() + Math.max(0L, unit.toNanos(timeout)) : 0L;
+            do {
+                long remainingNanos = timed ? Math.max(0L, deadline - System.nanoTime()) : 0L;
+                resolveAttemptOnServer(retryCatalog, timed, remainingNanos);
+            } while (!retryCatalog && !result.isDone());
+        }
+
+        private void resolveAttemptOnServer(boolean retryCatalog, boolean timed, long remainingNanos)
             throws InterruptedException, TimeoutException {
             if (!session.isRunning() || !isWorldLoaded()) {
                 cancel(true);
@@ -332,35 +369,41 @@ public final class NativeECOPlanning {
                 // Do not hold the request lock while waiting: cancel() must be able to interrupt the worker.
                 if (current.nativeFallback != null) {
                     result.complete(
-                        unit == null ? current.nativeFallback.get() : current.nativeFallback.get(timeout, unit));
+                        timed ? current.nativeFallback.get(
+                            Math.min(Integer.MAX_VALUE, TimeUnit.NANOSECONDS.toMillis(remainingNanos)),
+                            TimeUnit.MILLISECONDS) : current.nativeFallback.get());
                     return;
                 }
-                ICraftingPlan plan = unit == null ? current.ecoFuture.get() : current.ecoFuture.get(timeout, unit);
+                ICraftingPlan plan = timed ? current.ecoFuture.get(remainingNanos, TimeUnit.NANOSECONDS)
+                    : current.ecoFuture.get();
                 synchronized (this) {
                     if (result.isDone()) return;
                     if (plan == null) {
                         result.complete(failedJob("ECO planning ended without a plan"));
                     } else if (current.catalog.validatePlan(world, plan, false) < 0) {
-                        if (retry && retries < MAX_CATALOG_RETRIES) {
-                            if (ServerThread.tick() != current.startedTick) retryOnServerThread();
+                        if (retryCatalog && catalogRetries < MAX_CATALOG_RETRIES) {
+                            if (ServerThread.tick() != current.startedTick) retryCatalogOnServerThread();
                         } else {
                             result.complete(
                                 failedJob("Crafting network or recipes changed during planning; retry the request"));
                         }
-                    } else {
-                        var plannedOutput = plan.finalOutput();
-                        result.complete(
-                            new NativeECOCraftingJob(
-                                plan,
-                                plannedOutput.what()
-                                    .toNative(plannedOutput.amount()),
-                                current.snapshot,
-                                "",
-                                world,
-                                grid,
-                                session,
-                                current.catalog));
-                    }
+                    } else if (plan.simulation() || plan.usedItems()
+                        .isEmpty() || validateStockOnServer(plan)) {
+                            var plannedOutput = plan.finalOutput();
+                            result.complete(
+                                new NativeECOCraftingJob(
+                                    plan,
+                                    plannedOutput.what()
+                                        .toNative(plannedOutput.amount()),
+                                    current.snapshot,
+                                    "",
+                                    world,
+                                    grid,
+                                    session,
+                                    current.catalog,
+                                    extractionChecks,
+                                    null));
+                        }
                 }
             } catch (CancellationException cancelled) {
                 result.cancel(false);
@@ -369,6 +412,19 @@ public final class NativeECOPlanning {
             } catch (RuntimeException | LinkageError unavailable) {
                 result.complete(failedJob(String.valueOf(unavailable)));
             }
+        }
+
+        private boolean validateStockOnServer(ICraftingPlan plan) {
+            var shortfall = CraftingCpuHelper.initialShortfall(plan, GridView.of(grid), action);
+            if (shortfall.isEmpty()) return true;
+            extractionChecks.addAll(shortfall.keySet());
+            if (stockReplans < MAX_STOCK_REPLANS) {
+                stockReplans++;
+                restartOnServerThread(settings(grid, action));
+            } else {
+                result.complete(failedJob("Required stock is still unavailable after automatic replanning", shortfall));
+            }
+            return false;
         }
 
         @Override

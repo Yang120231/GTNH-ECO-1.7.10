@@ -1,16 +1,21 @@
 package cn.dancingsnow.neoecoae.crafting.planner;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Set;
 
+import appeng.api.config.Actionable;
 import appeng.api.implementations.tiles.IChestOrDrive;
 import appeng.items.storage.ItemCreativeStorageCell;
 import cn.dancingsnow.neoecoae.blocks.entity.storage.ECODriveBlockEntity;
+import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.display.terminal.ExactAmountSource;
 import cn.dancingsnow.neoecoae.crafting.planner.solve.PlannerInventorySnapshot;
 import cn.dancingsnow.neoecoae.grid.NEMachineLookup;
 import cn.dancingsnow.neoecoae.impl.storage.ECOCreativeCell;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
+import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.storage.StorageCell;
 
@@ -20,19 +25,36 @@ public final class ECOPlannerInventory {
     private ECOPlannerInventory() {}
 
     public static PlannerInventorySnapshot capture(GridView grid) {
+        return capture(grid, IActionSource.empty(), Collections.emptySet());
+    }
+
+    public static PlannerInventorySnapshot capture(GridView grid, IActionSource source, Set<AEKey> extractionChecks) {
         var storage = grid.getStorageService();
         var inventory = storage.getCachedInventory();
         Set<AEKey> unbounded = collectUnboundedKeys(grid);
-        var amounts = new java.util.LinkedHashMap<AEKey, cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount>();
-        for (var entry : inventory) if (entry.getLongValue() > 0)
-            amounts.put(entry.getKey(), cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount.of(entry.getLongValue()));
+        var amounts = new LinkedHashMap<AEKey, PlannerAmount>();
+        for (var entry : inventory)
+            if (entry.getLongValue() > 0) amounts.put(entry.getKey(), PlannerAmount.of(entry.getLongValue()));
         storage.getExactAmounts()
             .forEach((key, amount) -> {
                 if (amount.infinite()) {
                     amounts.remove(key);
                     unbounded.add(key);
-                } else amounts.put(key, cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount.of(amount.value()));
+                } else amounts.put(key, PlannerAmount.of(amount.value()));
             });
+        for (AEKey key : extractionChecks) {
+            long wanted = unbounded.contains(key) ? Long.MAX_VALUE
+                : amounts.getOrDefault(key, PlannerAmount.ZERO)
+                    .min(PlannerAmount.of(Long.MAX_VALUE))
+                    .longValueExact();
+            if (wanted <= 0) continue;
+            long extracted = storage.getInventory()
+                .extract(key, wanted, Actionable.SIMULATE, source);
+            if (extracted < wanted) {
+                unbounded.remove(key);
+                amounts.put(key, PlannerAmount.of(Math.max(0L, extracted)));
+            }
+        }
         return PlannerInventorySnapshot.exact(amounts, unbounded);
     }
 

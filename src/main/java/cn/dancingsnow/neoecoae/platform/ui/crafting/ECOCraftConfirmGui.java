@@ -1113,7 +1113,8 @@ public final class ECOCraftConfirmGui extends AEBaseGui implements ICraftingCPUT
     private boolean canForceRetry() {
         return (state.error == ECOCraftConfirmError.MISSING_INGREDIENT
             || state.error == ECOCraftConfirmError.STOCK_UNSTABLE) && !state.shortages.isEmpty()
-            && !state.cycleDetected;
+            && !state.cycleDetected
+            && ECOCraftConfirmRules.rejectStart(state, true) == null;
     }
 
     private void drawError(int mouseX, int mouseY) {

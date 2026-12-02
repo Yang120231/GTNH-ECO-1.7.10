@@ -421,7 +421,8 @@ public final class ECOCraftingPlannerService {
 
         private ComponentPlanner.Outcome rejectUnclosedSuccess(ComponentPlanner.Outcome solved, long amount) {
             if (solved.status() != PlanningStatus.SUCCESS) return solved;
-            var issue = ECOPlanMaterialValidator.firstDeficit(solved.state(), goal, amount, inventory, compiled);
+            var issue = ECOPlanMaterialValidator
+                .firstDeficit(solved.state(), goal, amount, inventorySnapshot, compiled);
             if (issue == null) return solved;
 
             String key = issue.key() == null ? "<plan>"

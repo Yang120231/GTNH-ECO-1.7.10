@@ -8,6 +8,7 @@ import org.jetbrains.annotations.Nullable;
 
 import cn.dancingsnow.neoecoae.api.me.planning.ECOPlannerOptions;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ECOPlanningResult;
+import cn.dancingsnow.neoecoae.crafting.planner.solve.PlannerInventorySnapshot;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CalculationStrategy;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingServiceView;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingPlan;
@@ -32,7 +33,11 @@ public final class ECOPlanningService {
 
     public static Future<ICraftingPlan> begin(GridView grid, CraftingServiceView catalog, AEKey goal, long amount,
         CalculationStrategy strategy, ECOPlannerOptions options) {
-        var inventory = ECOPlannerInventory.capture(grid);
+        return begin(catalog, ECOPlannerInventory.capture(grid), goal, amount, strategy, options);
+    }
+
+    public static Future<ICraftingPlan> begin(CraftingServiceView catalog, PlannerInventorySnapshot inventory,
+        AEKey goal, long amount, CalculationStrategy strategy, ECOPlannerOptions options) {
         ECOCraftingPlannerService.Session session = PLANNER.createSession(
             catalog,
             goal,

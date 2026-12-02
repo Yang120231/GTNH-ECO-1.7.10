@@ -1,11 +1,13 @@
 package cn.dancingsnow.neoecoae.crafting.planner;
 
+import java.util.Set;
 import java.util.concurrent.Future;
 
 import cn.dancingsnow.neoecoae.api.me.planning.ECOPlannerOptions;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ECOPlanningResult;
 import cn.dancingsnow.neoecoae.crafting.planner.result.PlanningStatus;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
+import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 
 /** Each invocation captures fresh inventory; unchanged provider structures may be reused across orders. */
@@ -13,8 +15,9 @@ public final class ECOBigOrderPlanner {
 
     private ECOBigOrderPlanner() {}
 
-    public static Future<Answer> begin(GridView grid, AEKey goal, long maximum, long bytes, ECOPlannerOptions options) {
-        var inventory = ECOPlannerInventory.capture(grid);
+    public static Future<Answer> begin(GridView grid, AEKey goal, long maximum, long bytes, ECOPlannerOptions options,
+        IActionSource action, Set<AEKey> extractionChecks) {
+        var inventory = ECOPlannerInventory.capture(grid, action, extractionChecks);
         var session = new ECOCraftingPlannerService().createSession(
             grid.captureCraftingService(),
             goal,

@@ -1,6 +1,7 @@
 package cn.dancingsnow.neoecoae.crafting.execution;
 
 import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.Future;
 
 import cn.dancingsnow.neoecoae.api.me.bigorder.ECOBigOrderProgress;
@@ -24,6 +25,7 @@ import cn.dancingsnow.neoecoae.platform.nbt.StringTag;
 final class ECOBigOrderController {
 
     private final ECOCraftingCPULogic host;
+    private final Set<AEKey> extractionChecks = new HashSet<>();
     private ECOBigCraftingOrder order;
     private AEKey goal;
     private ECOPlannerOptions options;
@@ -41,6 +43,7 @@ final class ECOBigOrderController {
     }
 
     void start(ECOBigOrderRequest admission, IActionSource source) {
+        extractionChecks.clear();
         this.order = new ECOBigCraftingOrder(
             host.getJob().link.getCraftingID(),
             admission.requested(),
@@ -123,7 +126,6 @@ final class ECOBigOrderController {
                             answer.capacity() ? ECOBigOrderState.WAITING_CAPACITY : ECOBigOrderState.WAITING_MATERIALS,
                             answer.capacity() ? "CAPACITY" : "MATERIALS");
                     } else {
-                        order.resetRetry();
                         var plan = answer.result()
                             .plan();
                         var grid = host.cpu.getGrid();
@@ -137,8 +139,14 @@ final class ECOBigOrderController {
                                 var missing = CraftingCpuHelper
                                     .tryExtractInitialItems(plan, grid, host.getInventory(), action);
                                 if (missing != null) {
+                                    extractionChecks.add(missing.what());
                                     releaseReservation();
                                     order.waitFor(ECOBigOrderState.WAITING_MATERIALS, "MATERIALS");
+                                    try {
+                                        extractionChecks.addAll(
+                                            CraftingCpuHelper.initialShortfall(plan, grid, action)
+                                                .keySet());
+                                    } catch (RuntimeException | LinkageError ignored) {}
                                 } else {
                                     var contract = answer.result()
                                         .executionContract();
@@ -189,7 +197,8 @@ final class ECOBigOrderController {
             return true;
         }
         var grid = host.cpu.getGrid();
-        if (grid == null || actionSource() == null) {
+        var action = actionSource();
+        if (grid == null || action == null) {
             order.waitFor(ECOBigOrderState.WAITING_CAPACITY, "SOURCE_UNAVAILABLE");
             host.markCpuDirty();
             return true;
@@ -203,7 +212,8 @@ final class ECOBigOrderController {
             long candidate = order.candidate();
             if (planningRevision != Long.MIN_VALUE && planningRevision == safeRevision && safeSegment > 0)
                 candidate = Math.min(candidate, safeSegment);
-            planning = ECOBigOrderPlanner.begin(grid, goal, candidate, host.cpu.getAvailableStorage(), options);
+            planning = ECOBigOrderPlanner
+                .begin(grid, goal, candidate, host.cpu.getAvailableStorage(), options, action, extractionChecks);
         } catch (java.util.concurrent.RejectedExecutionException busy) {
             order.waitFor(ECOBigOrderState.WAITING_CAPACITY, "PLANNER_BUSY");
         }
@@ -333,6 +343,7 @@ final class ECOBigOrderController {
 
     void clear() {
         cancel();
+        extractionChecks.clear();
         var oldKeys = new HashSet<>(pendingPreview.keySet());
         if (goal != null) oldKeys.add(goal);
         pendingPreview = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();

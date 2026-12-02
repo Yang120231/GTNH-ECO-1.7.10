@@ -17,7 +17,6 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEItemKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
-import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 
 /** Validates the physical material contract of a supposedly successful executable plan. */
 public final class ECOPlanMaterialValidator {
@@ -30,7 +29,7 @@ public final class ECOPlanMaterialValidator {
      * raw AE2 pattern contract, with the same explicit processing item-ID overrides retained by the CPU job.
      */
     public static @Nullable Issue firstDeficit(SolveState state, AEKey finalGoal, long finalAmount,
-        KeyCounter initialInventory, @Nullable CompiledNetwork network) {
+        @Nullable PlannerInventorySnapshot initialInventory, @Nullable CompiledNetwork network) {
         if (state == null || finalGoal == null || finalAmount <= 0L) {
             return new Issue(null, PlannerAmount.ZERO, PlannerAmount.ZERO, "INVALID_PLAN_ARGUMENT");
         }
@@ -41,8 +40,17 @@ public final class ECOPlanMaterialValidator {
         Map<IPatternDetails, List<CompiledInput>> compiledInputs = compiledInputs(network);
         // Only usedItems are transferred into the crafting CPU when the plan is submitted. Unreserved network
         // inventory is therefore not executable supply and must not be allowed to close this material balance.
-        state.usedAmounts()
-            .forEach((key, amount) -> add(supply, key, amount));
+        for (var entry : state.used) {
+            AEKey key = entry.getKey();
+            PlannerAmount required = entry.getValue();
+            if (initialInventory != null && !initialInventory.isUnbounded(key)) {
+                PlannerAmount available = initialInventory.amountOf(key);
+                if (required.compareTo(available) > 0) {
+                    return new Issue(key, required, available, "INITIAL_STOCK_DEFICIT");
+                }
+            }
+            add(supply, key, required);
+        }
         state.emittedAmounts()
             .forEach((key, amount) -> add(supply, key, amount));
 
@@ -142,7 +150,7 @@ public final class ECOPlanMaterialValidator {
     }
 
     public static @Nullable Issue firstDeficit(SolveState state, AEKey finalGoal, long finalAmount,
-        KeyCounter initialInventory) {
+        @Nullable PlannerInventorySnapshot initialInventory) {
         return firstDeficit(state, finalGoal, finalAmount, initialInventory, null);
     }
 

@@ -3,8 +3,10 @@ package cn.dancingsnow.neoecoae.platform.ae2.crafting.confirm;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Future;
 import java.util.function.Supplier;
@@ -44,6 +46,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCrafting
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOPlanning;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
+import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 import cn.dancingsnow.neoecoae.platform.mixin.ContainerCraftConfirmAccessor;
@@ -81,6 +84,7 @@ public final class ECOCraftConfirmTracker {
 
         final ContainerCraftConfirm container;
         final ECOCraftConfirmSession session = new ECOCraftConfirmSession();
+        final Set<AEKey> extractionChecks = new LinkedHashSet<>();
         /** Planner options of the ECO request, kept for a big order's later segment planning. */
         @Nullable
         ECOPlannerOptions options;
@@ -158,7 +162,7 @@ public final class ECOCraftConfirmTracker {
         if (!eco) return;
         // AE2 only clears these flags after a submission, not when a calculation returns a simulation.
         if (result != null && result.isSimulation()) stopAutoStart(container);
-        observe(container, session, result);
+        observe(tracked, result);
         if (result == null && job == null)
             session.planningFailed(() -> "ECO planning ended without a plan; see the server log");
         if (result != null && result != tracked.cpuCheckedResult) {
@@ -174,8 +178,10 @@ public final class ECOCraftConfirmTracker {
         push(player, container, session);
     }
 
-    private static void observe(ContainerCraftConfirm container, ECOCraftConfirmSession session,
-        @Nullable ICraftingJob result) {
+    private static void observe(Tracked tracked, @Nullable ICraftingJob result) {
+        ContainerCraftConfirm container = tracked.container;
+        ECOCraftConfirmSession session = tracked.session;
+        Object previous = session.observedResult();
         session.observeResult(result, version -> {
             if (result instanceof NativeECOCraftingJob ecoJob) {
                 session.display(ECOCraftConfirmReports.resolve(ecoJob.sourcePlan()));
@@ -184,6 +190,12 @@ public final class ECOCraftConfirmTracker {
             return NativeCraftConfirmReports
                 .build(result, actionSource(container), session.cyclePlanningEnabled(), version);
         });
+        if (previous != session.observedResult() && result instanceof NativeECOCraftingJob job) {
+            var shortfall = job.publicationShortfall();
+            if (shortfall != null) {
+                session.fail(ECOCraftConfirmError.STOCK_UNSTABLE, "", shortages(shortfall));
+            }
+        }
     }
 
     /**
@@ -364,7 +376,7 @@ public final class ECOCraftConfirmTracker {
                     .initialShortfall(job.sourcePlan(), GridView.of(grid), IActionSource.of(source));
                 if (!shortfall.isEmpty()) {
                     if (!forced) {
-                        stockChanged(player, tracked, retry, "", () -> shortages(shortfall));
+                        stockChanged(player, tracked, retry, "", shortfall.keySet(), () -> shortages(shortfall));
                         return;
                     }
                     if (session.state().cycleDetected) {
@@ -393,13 +405,15 @@ public final class ECOCraftConfirmTracker {
             var receipt = confirmation == null ? null : confirmation.receipt;
             if (link == null && (receipt == null || !receipt.successful())) {
                 if (receipt != null && receipt.errorCode() == CraftingSubmitErrorCode.MISSING_INGREDIENT) {
-                    stockChanged(
+                    var missing = receipt.missingIngredient();
+                    if (missing == null) reject(player, tracked, ECOCraftConfirmError.MISSING_INGREDIENT, "");
+                    else stockChanged(
                         player,
                         tracked,
                         retry,
                         "",
-                        () -> receipt.missingIngredient() == null ? Collections.emptyList()
-                            : Collections.singletonList(receipt.missingIngredient()));
+                        Collections.singleton(missing.what()),
+                        () -> Collections.singletonList(missing));
                     return;
                 }
                 // A null link with no receipt is ambiguous. Show any shortage we can see now, but never replay
@@ -482,12 +496,23 @@ public final class ECOCraftConfirmTracker {
         }
         stopAutoStart(container);
         if (rejection != null) {
-            if (!forced && job.getCraftingMode() == CraftingMode.STANDARD
-                && rejection.error == ECOCraftConfirmError.MISSING_INGREDIENT) {
-                stockChanged(player, tracked, Replan.REVIEW, rejection.detail, Collections::emptyList);
-                return;
-            }
-            rejectBigOrder(player, tracked, rejection.error, rejection.reason, rejection.detail);
+            var shortfall = rejection.shortfall;
+            if (shortfall.isEmpty()) {
+                rejectBigOrder(player, tracked, rejection.error, rejection.reason, rejection.detail);
+            } else if (!forced && job.getCraftingMode() == CraftingMode.STANDARD
+                && rejection.error == ECOCraftConfirmError.MISSING_INGREDIENT
+                && rejection.replanForStock) {
+                    stockChanged(
+                        player,
+                        tracked,
+                        Replan.REVIEW,
+                        rejection.detail,
+                        shortfall.keySet(),
+                        () -> shortages(shortfall));
+                } else {
+                    tracked.extractionChecks.addAll(shortfall.keySet());
+                    reject(player, tracked, rejection.error, rejection.detail, shortages(shortfall));
+                }
             return;
         }
         container.switchToOriginalGUI();
@@ -544,7 +569,8 @@ public final class ECOCraftConfirmTracker {
 
     /** No submission is retried synchronously: replace the entire plan once, or leave an actionable error. */
     private static void stockChanged(EntityPlayerMP player, Tracked tracked, Replan retry, String detail,
-        Supplier<List<GenericStack>> shortages) {
+        Set<AEKey> affectedKeys, Supplier<List<GenericStack>> shortages) {
+        tracked.extractionChecks.addAll(affectedKeys);
         if (!tracked.session.canReplanForStock()) {
             reject(player, tracked, ECOCraftConfirmError.STOCK_UNSTABLE, detail, shortages.get());
             return;
@@ -568,6 +594,7 @@ public final class ECOCraftConfirmTracker {
         tracked.session.closeImprovements();
         try {
             ICraftingJob previous = access.neoecoae$getResult();
+            if (previous instanceof NativeECOCraftingJob job) tracked.extractionChecks.addAll(job.extractionChecks());
             var output = previous == null ? container.getItemToCraft() : previous.getOutput();
             if (output == null || output.getStackSize() <= 0) {
                 reject(player, tracked, ECOCraftConfirmError.NO_PLAN, "");
@@ -575,9 +602,14 @@ public final class ECOCraftConfirmTracker {
             }
             var host = planningHost(container);
             options = host == null ? null : ECOPlannerOptions.from(host);
-            ICraftingGrid crafting = grid.getCache(ICraftingGrid.class);
-            pending = crafting
-                .beginCraftingJob(container.getWorld(), grid, actionSource(container), output.copy(), null);
+            BaseActionSource source = actionSource(container);
+            pending = tracked.extractionChecks.isEmpty() ? null
+                : NativeECOPlanning
+                    .begin(container.getWorld(), grid, source, output.copy(), null, tracked.extractionChecks);
+            if (pending == null) {
+                ICraftingGrid crafting = grid.getCache(ICraftingGrid.class);
+                pending = crafting.beginCraftingJob(container.getWorld(), grid, source, output.copy(), null);
+            }
         } catch (RuntimeException | LinkageError failure) {
             reject(player, tracked, ECOCraftConfirmError.REPLAN_FAILED, String.valueOf(failure));
             return;
@@ -630,10 +662,7 @@ public final class ECOCraftConfirmTracker {
         List<GenericStack> shortages) {
         stopAutoStart(tracked.container);
         // A failed quick start can precede the first tracker tick. Build that plan's report before attaching its error.
-        observe(
-            tracked.container,
-            tracked.session,
-            ((ContainerCraftConfirmAccessor) tracked.container).neoecoae$getResult());
+        observe(tracked, ((ContainerCraftConfirmAccessor) tracked.container).neoecoae$getResult());
         tracked.session.fail(error, detail, shortages);
         push(player, tracked.container, tracked.session);
     }

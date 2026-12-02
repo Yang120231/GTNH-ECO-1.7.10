@@ -1,7 +1,11 @@
 package cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu;
 
+import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
+
+import org.jetbrains.annotations.Nullable;
 
 import appeng.api.config.CraftingMode;
 import appeng.api.networking.crafting.ICraftingCPU;
@@ -17,6 +21,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.confirm.ConfirmSubmitSource
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** Immutable native terminal facade; the original ECO plan and its execution contract remain intact. */
 @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -26,6 +31,9 @@ public final class NativeECOCraftingJob implements ICraftingJob {
     private final IAEStack<?> output;
     private final MECraftingInventory snapshot;
     private final String error;
+    private final Set<AEKey> extractionChecks;
+    @Nullable
+    private final KeyCounter publicationShortfall;
     private final net.minecraft.world.World world;
     private final appeng.api.networking.IGrid grid;
     private final cn.dancingsnow.neoecoae.platform.network.ServerTasks.Session session;
@@ -36,7 +44,8 @@ public final class NativeECOCraftingJob implements ICraftingJob {
 
     NativeECOCraftingJob(ICraftingPlan plan, IAEStack<?> output, MECraftingInventory snapshot, String error,
         net.minecraft.world.World world, appeng.api.networking.IGrid grid,
-        cn.dancingsnow.neoecoae.platform.network.ServerTasks.Session session, CraftingServiceView catalog) {
+        cn.dancingsnow.neoecoae.platform.network.ServerTasks.Session session, CraftingServiceView catalog,
+        Set<AEKey> extractionChecks, @Nullable KeyCounter publicationShortfall) {
         this.world = world;
         this.grid = grid;
         this.session = session;
@@ -46,6 +55,9 @@ public final class NativeECOCraftingJob implements ICraftingJob {
         this.output = output.copy();
         this.snapshot = snapshot;
         this.error = error;
+        this.extractionChecks = extractionChecks.isEmpty() ? Collections.emptySet()
+            : JdkCompat.setCopyOf(extractionChecks);
+        this.publicationShortfall = publicationShortfall == null ? null : publicationShortfall.freeze();
     }
 
     /** Planned against this grid in the running server session, including CPUs in other loaded dimensions. */
@@ -80,7 +92,9 @@ public final class NativeECOCraftingJob implements ICraftingJob {
             world,
             grid,
             session,
-            catalog);
+            catalog,
+            extractionChecks,
+            publicationShortfall);
     }
 
     /**
@@ -92,7 +106,17 @@ public final class NativeECOCraftingJob implements ICraftingJob {
             || !better.finalOutput()
                 .equals(plan.finalOutput()))
             throw new IllegalArgumentException("An improved plan must answer the same request");
-        return new NativeECOCraftingJob(better, output, snapshot, error, world, grid, session, catalog);
+        return new NativeECOCraftingJob(
+            better,
+            output,
+            snapshot,
+            error,
+            world,
+            grid,
+            session,
+            catalog,
+            extractionChecks,
+            publicationShortfall);
     }
 
     @Override
@@ -155,6 +179,14 @@ public final class NativeECOCraftingJob implements ICraftingJob {
 
     public String getErrorMessage() {
         return error;
+    }
+
+    public Set<AEKey> extractionChecks() {
+        return extractionChecks;
+    }
+
+    public @Nullable KeyCounter publicationShortfall() {
+        return publicationShortfall;
     }
 
     /**
