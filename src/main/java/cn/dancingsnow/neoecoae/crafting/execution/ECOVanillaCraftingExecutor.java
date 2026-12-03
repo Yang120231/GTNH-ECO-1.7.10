@@ -106,9 +106,6 @@ final class ECOVanillaCraftingExecutor {
     private final HashSet<ICraftingMedium> knownBusyMediums = new HashSet<>();
     private final HashMap<ICraftingPatternDetails, List<ICraftingMedium>> parallelismProvider = new HashMap<>();
     private final Map<IPatternDetails, ECOExecutionTaskProgress> workableTasks = new LinkedHashMap<>();
-    /** Adaptive copy count per medium and pattern, shared logic with ECO-planned jobs; kept across ticks. */
-    private final Map<ICraftingMedium, Map<ICraftingPatternDetails, ECONativeBatchDispatch.Ramp>> ramps =
-        new java.util.IdentityHashMap<>();
     private int remainingOperations;
     private boolean somethingChanged;
     /*
@@ -139,7 +136,6 @@ final class ECOVanillaCraftingExecutor {
         knownBusyMediums.clear();
         parallelismProvider.clear();
         workableTasks.clear();
-        ramps.clear();
         fuzzyView = null;
         finalPatternJob = null;
         finalPattern = null;
@@ -279,18 +275,10 @@ final class ECOVanillaCraftingExecutor {
                         && !job.vanillaFakeCrafting
                         && !(traits.isFakeCraftingMode(medium) && isFinalPattern(job, details))
                         && ECONativeBatchDispatch.canBatch(medium, published)) {
-                        var ramp = ramp(medium, details);
-                        long tick = world.getTotalWorldTime();
-                        long accepted = tryBatchPush(
-                            job,
-                            published,
-                            medium,
-                            ramp,
-                            tick,
-                            progress.value,
-                            eg,
-                            cc,
-                            world);
+                        // Learned per medium and published pattern, shared with ECO-planned jobs and kept across jobs.
+                        var ramp = ECONativeBatchDispatch.ramp(medium, liveDetails);
+                        long tick = cn.dancingsnow.neoecoae.platform.minecraft.TickClock.currentTick();
+                        long accepted = tryBatchPush(job, published, medium, ramp, tick, progress.value, eg, cc, world);
                         if (job.suspended) return;
                         if (accepted == 0 && !ramp.canFallback(tick)) {
                             // Occupied, or already refused one copy this tick: retried next tick.
@@ -500,11 +488,6 @@ final class ECOVanillaCraftingExecutor {
         return upgrades > 0 ? base * Math.pow(4.0, upgrades) : base;
     }
 
-    private ECONativeBatchDispatch.Ramp ramp(ICraftingMedium medium, ICraftingPatternDetails details) {
-        return ramps.computeIfAbsent(medium, ignored -> new java.util.IdentityHashMap<>())
-            .computeIfAbsent(details, ignored -> new ECONativeBatchDispatch.Ramp());
-    }
-
     /**
      * One visit of the shared adaptive ramp (the same {@link ECONativeBatchDispatch} ECO-planned jobs use): a fully
      * taken push doubles, a refused one halves, an occupied target waits a tick. The whole visit costs one native
@@ -513,7 +496,7 @@ final class ECOVanillaCraftingExecutor {
     private long tryBatchPush(ExecutingCraftingJob job, NativePatternDetails pattern, ICraftingMedium medium,
         ECONativeBatchDispatch.Ramp ramp, long tick, long crafts, IEnergyGrid service, CraftingGridCache cache,
         World world) {
-        if (ramp.begin(tick) == 0L) return 0;
+        if (ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(medium)) == 0L) return 0;
         var details = pattern.nativeDetails();
         var inputs = new ArrayList<KeyCounter>();
         if (!NativePatternDetails.mightHaveEmptyInputs(details)) {
@@ -575,8 +558,8 @@ final class ECOVanillaCraftingExecutor {
                     });
                 // Local reservation or materialization failed: the medium gave no feedback.
                 if (visit[0] == null) break;
-                if (!ramp.record(offer, visit[0], tick) || admission.status() == ECOBatchAdmission.Status.ACCEPTED
-                    && offer < maxOffer
+                if (!ramp.record(offer, visit[0], tick)
+                    || admission.status() == ECOBatchAdmission.Status.ACCEPTED && offer < maxOffer
                     || job.suspended
                     || host.getJob() != job) break;
             }

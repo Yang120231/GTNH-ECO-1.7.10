@@ -53,8 +53,8 @@ final class ECOProcessingPatternDispatcher {
 
     boolean canVisitScaled(ECOCraftingDispatchRequest request, ICraftingProvider provider, ProbeState state,
         ECOCraftingDispatchBudget budget) {
-        return budget.remainingScaled() > 0 && state.ramp.canDispatch(budget.tick())
-            && supportsScaledDispatchCached(request, provider, state, budget.tick());
+        return budget.remainingScaled() > 0 && state.ramp(provider, request.pattern())
+            .canDispatch(budget.tick()) && supportsScaledDispatchCached(request, provider, state, budget.tick());
     }
 
     boolean supportsScaledDispatchCached(ECOCraftingDispatchRequest request, ICraftingProvider provider,
@@ -122,8 +122,9 @@ final class ECOProcessingPatternDispatcher {
         if (limit <= 0 || !canVisitScaled(request, provider, state, budget)) return null;
         long tick = budget.tick();
         var nativeProvider = (NativeCraftingProvider) provider;
-        var ramp = state.ramp;
-        if (ramp.begin(tick) == 0L) return null;
+        var ramp = state.ramp(nativeProvider, request.pattern());
+        if (ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(nativeProvider.nativeMedium())) == 0L)
+            return null;
         long transportLimit = nativeProvider.scaledProcessingCopyLimit(request.inputs());
         IPatternDetails cachedExecutionPattern = null;
         long cachedCopies = 0;
@@ -245,11 +246,29 @@ final class ECOProcessingPatternDispatcher {
     @com.github.bsideup.jabel.Desugar
     private record Eligibility(long tick, boolean supported) {}
 
-    /** Per provider and pattern: the shared ramp and the ordinary single-copy pacing both survive visits. */
+    /**
+     * Per provider and pattern: the single-copy pacing survives visits of this job; the learned batch size lives in
+     * {@link ECONativeBatchDispatch#ramp}, keyed by the physical medium, so it outlives the job and is shared with
+     * AE2-planned jobs.
+     */
     static final class ProbeState {
 
         final ECOCraftingDispatchStrategy singles = new ECOCraftingDispatchStrategy();
-        final ECONativeBatchDispatch.Ramp ramp = new ECONativeBatchDispatch.Ramp();
         private Eligibility eligibility;
+        private ECONativeBatchDispatch.Ramp ramp;
+
+        ECONativeBatchDispatch.Ramp ramp(ICraftingProvider provider, IPatternDetails pattern) {
+            if (ramp == null) {
+                var original = ECOPatternWrappers.unwrap(pattern);
+                ramp = provider instanceof NativeCraftingProvider nativeProvider
+                    && original instanceof NativePatternDetails
+                        ? ECONativeBatchDispatch.ramp(
+                            nativeProvider.nativeMedium(),
+                            nativeProvider.nativePatternFor(original)
+                                .nativeDetails())
+                        : new ECONativeBatchDispatch.Ramp();
+            }
+            return ramp;
+        }
     }
 }

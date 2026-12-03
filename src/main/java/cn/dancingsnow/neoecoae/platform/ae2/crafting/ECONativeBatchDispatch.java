@@ -1,6 +1,9 @@
 package cn.dancingsnow.neoecoae.platform.ae2.crafting;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
@@ -12,6 +15,7 @@ import appeng.api.implementations.tiles.ICraftingMachine;
 import appeng.api.networking.crafting.ICraftingMedium;
 import appeng.api.networking.crafting.ICraftingPatternDetails;
 import appeng.api.storage.data.IAEStack;
+import appeng.api.util.IInterfaceViewable;
 import appeng.container.ContainerNull;
 import appeng.helpers.DualityInterface;
 import appeng.helpers.IInterfaceHost;
@@ -58,10 +62,65 @@ public final class ECONativeBatchDispatch {
 
     private ECONativeBatchDispatch() {}
 
+    /**
+     * Learned copy counts, keyed weakly by the physical medium and then by its native pattern. Learning outlives a
+     * job (and the job-scoped provider cursors), so a medium that took a full batch once is offered one again
+     * instead of re-probing from one copy. Both execution paths read the same entries; dispatch is server-thread only.
+     */
+    private static final Map<ICraftingMedium, Map<ICraftingPatternDetails, Ramp>> RAMPS = new WeakHashMap<>();
+
+    private static final ClassValue<AssemblerSize> ASSEMBLER_SIZE = new ClassValue<>() {
+
+        @Override
+        protected AssemblerSize computeValue(Class<?> type) {
+            // GTNL names the long crafting metadata setAssemblerSize; GT Never Reset prefixes it with gtnr$.
+            var plain = AssemblerSize.find(type, "setAssemblerSize", "getAssemblerSize");
+            return plain.available() ? plain
+                : AssemblerSize.find(type, "gtnr$setAssemblerSize", "gtnr$getAssemblerSize");
+        }
+    };
+
+    /** The shared learned copy count of one medium and native pattern. */
+    public static Ramp ramp(ICraftingMedium medium, ICraftingPatternDetails pattern) {
+        synchronized (RAMPS) {
+            return RAMPS.computeIfAbsent(medium, ignored -> new WeakHashMap<>())
+                .computeIfAbsent(pattern, ignored -> new Ramp());
+        }
+    }
+
+    /**
+     * Whether the medium declares, through AE2's pattern optimization switch, that it takes multiplied processing
+     * patterns. Such a medium is offered the whole remaining batch at once; only a refusal makes it probe. AE2
+     * interfaces forward into a neighbour of unknown capacity, so they keep probing.
+     */
+    public static boolean declaresScaledPatterns(ICraftingMedium medium) {
+        if (!(medium instanceof IInterfaceViewable viewable) || medium instanceof DualityInterface) return false;
+        try {
+            return viewable.allowsPatternOptimization();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    /**
+     * A crafting-pattern provider (an assembler matrix) may size its work from the table's assembler metadata
+     * instead of the stack amounts, so a multi-copy table is only safe when that metadata can be set and read back.
+     */
+    private static boolean readsAssemblerSize(ICraftingMedium medium) {
+        if (!(medium instanceof IInterfaceViewable viewable)) return false;
+        try {
+            return viewable.isCraftingPatternProvider();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return true;
+        }
+    }
+
     /** Live reason this medium only takes single copies right now, or {@code null} when it may batch. */
     @Nullable
     public static String singleCopyReason(ICraftingMedium medium) {
         if (medium.getBlockingMode() == ICraftingMedium.BlockingMode.BLOCKING) return "blocking_mode";
+        if (readsAssemblerSize(medium) && !ASSEMBLER_SIZE.get(MEInventoryCrafting.class)
+            .available()) return "assembler_size_unavailable";
         if (!(medium instanceof DualityInterface duality)) return null;
         if (NativeCraftingProvider.hasCraftingLock(duality)) return "crafting_lock";
         if (duality.getConfigManager()
@@ -106,7 +165,7 @@ public final class ECONativeBatchDispatch {
         long copies) {
         if (copies < 1L || copies > 1L && !canBatch(medium, published)) return Visit.REJECTED;
         var table = processingTable(published, totalInputs, copies);
-        if (table == null) return Visit.REJECTED;
+        if (table == null || !applyAssemblerSize(table, copies)) return Visit.REJECTED;
         if (push(medium, published.nativeDetails(), table)) {
             for (var counter : totalInputs) counter.clear();
             return isFullyInserted(medium) ? Visit.FULL : Visit.BUFFERED;
@@ -192,6 +251,45 @@ public final class ECONativeBatchDispatch {
         return table;
     }
 
+    /**
+     * Stamps the copy count into the table's assembler metadata and reads it back. The scaled stack amounts stay in
+     * the table too, so a medium that counts amounts and one that counts the metadata both see {@code copies}. Without
+     * the metadata only a single copy is safe.
+     */
+    static boolean applyAssemblerSize(MEInventoryCrafting table, long copies) {
+        var access = ASSEMBLER_SIZE.get(table.getClass());
+        if (!access.available()) return copies == 1L;
+        try {
+            access.setter()
+                .invoke(table, copies);
+            return Long.valueOf(copies)
+                .equals(
+                    access.getter()
+                        .invoke(table));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    @com.github.bsideup.jabel.Desugar
+    private record AssemblerSize(@Nullable Method setter, @Nullable Method getter) {
+
+        boolean available() {
+            return setter != null && getter != null;
+        }
+
+        static AssemblerSize find(Class<?> type, String setterName, String getterName) {
+            try {
+                Method setter = type.getMethod(setterName, long.class);
+                Method getter = type.getMethod(getterName);
+                return getter.getReturnType() == long.class ? new AssemblerSize(setter, getter)
+                    : new AssemblerSize(null, null);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError absent) {
+                return new AssemblerSize(null, null);
+            }
+        }
+    }
+
     /** Native push; a refusal that changed the table, or a throw, leaves ownership unknown. */
     static boolean push(ICraftingMedium medium, ICraftingPatternDetails details, MEInventoryCrafting table) {
         var before = new ArrayList<IAEStack<?>>();
@@ -205,7 +303,8 @@ public final class ECONativeBatchDispatch {
         try {
             accepted = medium.pushPattern(details, table);
         } catch (RuntimeException | Error failure) {
-            throw new ECOIndeterminateBatchException("Native medium ownership is uncertain after dispatch failure",
+            throw new ECOIndeterminateBatchException(
+                "Native medium ownership is uncertain after dispatch failure",
                 failure);
         }
         if (!accepted) for (int i = 0; i < table.getSizeInventory(); i++) {
@@ -276,6 +375,9 @@ public final class ECONativeBatchDispatch {
         private long next = 1L;
         private long owned;
         private boolean growing;
+        private boolean direct;
+        /** A size refusal was seen: grow from the learned size instead of offering everything again. */
+        private boolean limited;
 
         /** Learned copies per push. */
         public long size() {
@@ -312,9 +414,19 @@ public final class ECONativeBatchDispatch {
 
         /** Starts a visit; returns the first offer size, or 0 when this medium must wait. */
         public long begin(long tick) {
+            return begin(tick, false);
+        }
+
+        /**
+         * Starts a visit. A medium that {@linkplain #declaresScaledPatterns declares} multiplied patterns is offered
+         * {@link #MAX_COPIES} straight away (the caller still bounds it by what remains). Once it refuses a size it
+         * is treated like any other medium: halve, then double again from the learned size.
+         */
+        public long begin(long tick, boolean declared) {
             owned = 0L;
             growing = tick >= nextGrowTick;
-            next = Math.min(size, MAX_COPIES);
+            direct = declared && growing && !limited;
+            next = Math.min(direct ? MAX_COPIES : size, MAX_COPIES);
             return canDispatch(tick) ? next : 0L;
         }
 
@@ -355,11 +467,14 @@ public final class ECONativeBatchDispatch {
                         nextDispatchTick = nextFallbackTick = tick + 1;
                         return false;
                     }
+                    // A direct offer is the whole remainder, so its refusal is capacity feedback: halve from it.
+                    if (direct && offered < next) next = offered;
                     // An offer cut short by stock or power is not the learned size; let the one-copy push try.
                     if (offered < next) {
                         nextDispatchTick = tick + 1;
                         return false;
                     }
+                    limited = true;
                     if (offered > 1L) {
                         size = next = Math.max(1L, offered / 2L);
                         growing = false;

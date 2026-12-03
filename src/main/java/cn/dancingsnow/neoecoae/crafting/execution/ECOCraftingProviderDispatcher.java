@@ -125,8 +125,7 @@ final class ECOCraftingProviderDispatcher {
             boolean blocking = NativeProviderAdapters.isEnabled(provider);
             if (totalAccepted == 0L && !blocking && liveRequest.job().exactOrder) {
                 var exact = cappedLimit == Long.MAX_VALUE
-                    ? fastPath
-                        .tryExactDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt)
+                    ? fastPath.tryExactDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt)
                     : fastPath.tryExactDispatch(
                         liveRequest,
                         provider,
@@ -134,9 +133,8 @@ final class ECOCraftingProviderDispatcher {
                         energyService,
                         markProviderAttempt,
                         cappedLimit);
-                if (exact != null) return Result.accepted(
-                    cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan.bounded(exact),
-                    true);
+                if (exact != null) return Result
+                    .accepted(cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan.bounded(exact), true);
                 if (liveRequest.job().suspended || !budget.canStartSubmission()) return Result.none();
             }
 
@@ -149,8 +147,10 @@ final class ECOCraftingProviderDispatcher {
                     // Exhausted submissions pause this pattern until the next tick; the provider did not fail.
                     continue;
                 }
-                if (!feedback.ramp.canFallback(budget.tick())) continue;
-                if (feedback.ramp.canDispatch(budget.tick())) {
+                if (!feedback.ramp(provider, liveRequest.pattern())
+                    .canFallback(budget.tick())) continue;
+                if (feedback.ramp(provider, liveRequest.pattern())
+                    .canDispatch(budget.tick())) {
                     var planning = ECOBatchDispatchPlanning.prepare(liveRequest, provider);
                     long dispatchable = remainingCrafts;
                     if (dispatchable > 1 && traversal.hasUninspectedProviders()) {
@@ -195,7 +195,8 @@ final class ECOCraftingProviderDispatcher {
                         if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
                     }
                     // Refused because the target is occupied or locked: a one-copy push would be refused too.
-                    if (!feedback.ramp.canFallback(budget.tick()) || !budget.hasTime()) continue;
+                    if (!feedback.ramp(provider, liveRequest.pattern())
+                        .canFallback(budget.tick()) || !budget.hasTime()) continue;
                 }
                 // A scaled adapter is an optimization boundary. Its eligibility can be
                 // valid while the live target rejects the current offer (stale target,

@@ -236,7 +236,7 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
                 if (!counter.isEmpty()) throw new IllegalArgumentException("Unexpected native crafting input surplus");
         } else {
             table = ECONativeBatchDispatch.processingTable(nativePattern, inputHolder, copies);
-            if (table == null) return false;
+            if (table == null || !ECONativeBatchDispatch.applyAssemblerSize(table, copies)) return false;
         }
         boolean accepted = ECONativeBatchDispatch.push(medium, nativePattern.nativeDetails(), table);
         if (accepted) for (var counter : inputHolder) counter.clear();
