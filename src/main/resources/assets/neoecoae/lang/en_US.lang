@@ -1137,7 +1137,6 @@ neoecoae.configuration.ecoCpuPushTickLimit=CPU Push Tick Limit
 neoecoae.configuration.ecoCpuPushTickLimit.tooltip=Safety ceiling for ordinary one-copy attempts per ECO CPU per tick, including refusals. The actual rate is learned separately for each receiver and pattern. Verified multi-copy batches do not spend this allowance.
 neoecoae.configuration.ecoCpuTickTimeBudgetMs=ECO Dispatch Time Budget (ms)
 neoecoae.configuration.ecoCpuTickTimeBudgetMs.tooltip=Soft time budget per ECO CPU per tick, shared by all dispatch passes. In-flight transfers finish before yielding.
-neoecoae.configuration.extraDirectBatchMedia=Additional atomic direct-batch crafting media
 neoecoae.configuration.ecoFastPathCacheSize=Fast Path Cache Size
 neoecoae.configuration.ecoFastPathCacheSize.tooltip=Maximum recipe entries kept in each ECO fast path cache.
 neoecoae.configuration.ecoPlanningMaxMemoryMiB=ECO Planning Memory Budget (MiB)

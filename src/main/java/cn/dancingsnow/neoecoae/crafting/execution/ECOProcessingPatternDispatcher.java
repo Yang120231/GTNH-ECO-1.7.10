@@ -8,7 +8,6 @@ import appeng.api.config.Actionable;
 import appeng.api.networking.energy.IEnergyGrid;
 import cn.dancingsnow.neoecoae.api.me.pattern.ECOPatternWrappers;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
-import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProviders;
 import cn.dancingsnow.neoecoae.compat.ae2.ECOProcessingExecutionPattern;
 import cn.dancingsnow.neoecoae.compat.proghatches.ProgrammableHatchCrafting;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission;
@@ -16,6 +15,7 @@ import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchExecutor;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchMode;
 import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOBatchCraftingHelper;
 import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOFastPathStacks;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.ECONativeBatchDispatch;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingProvider;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeCraftingProvider;
@@ -23,7 +23,8 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativePatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeProviderAdapters;
 
 /**
- * ECO owns processing batch growth; optional adapters only transport the selected batch.
+ * ECO owns processing batch growth through {@link ECONativeBatchDispatch.Ramp}: every real native medium gets the
+ * same adaptive doubling (at most {@link ECONativeBatchDispatch#MAX_COPIES} copies per push), with no per-mod lane.
  *
  * <p>
  * The per-tick budget counts provider submissions, never crafts: one push carrying a billion copies costs one
@@ -32,7 +33,6 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeProviderAdapters;
 final class ECOProcessingPatternDispatcher {
 
     private static final long ELIGIBILITY_CACHE_TICKS = 10L;
-    private static final long SCALE_PROBE_INTERVAL_TICKS = 2L;
     private final ECOCraftingCPULogic owner;
     private final ECOCraftingEnergyTransaction energy;
     private final ECOCraftingDispatchAccounting accounting;
@@ -44,17 +44,16 @@ final class ECOProcessingPatternDispatcher {
         this.accounting = accounting;
     }
 
-    /** The two native batch lanes are independent of the allowance for ordinary calls. */
+    /** The batch lane is independent of the allowance for ordinary calls. */
     boolean mayAttemptScaled(ICraftingProvider provider, IPatternDetails pattern, ECOCraftingDispatchBudget budget) {
-        return provider instanceof NativeCraftingProvider nativeProvider && (budget.remainingScaled() > 0
-            && (nativeProvider.supportsCountedBatch(pattern) || nativeProvider.supportsScaledProcessing())
-            || nativeProvider.canDeliverCircuitInstantly(pattern));
+        return provider instanceof NativeCraftingProvider nativeProvider
+            && (budget.remainingScaled() > 0 && nativeProvider.supportsScaledProcessing()
+                || nativeProvider.canDeliverCircuitInstantly(pattern));
     }
 
     boolean canVisitScaled(ECOCraftingDispatchRequest request, ICraftingProvider provider, ProbeState state,
         ECOCraftingDispatchBudget budget) {
-        return budget.remainingScaled() > 0 && budget.tick() >= state.nextFallbackTick
-            && budget.tick() >= state.nextDispatchTick
+        return budget.remainingScaled() > 0 && state.ramp.canDispatch(budget.tick())
             && supportsScaledDispatchCached(request, provider, state, budget.tick());
     }
 
@@ -114,57 +113,7 @@ final class ECOProcessingPatternDispatcher {
         return count;
     }
 
-    long tryCountedDispatch(ECOCraftingDispatchRequest request, ICraftingProvider provider, double onePower,
-        IEnergyGrid service, Consumer<ICraftingProvider> mark, ECOCraftingDispatchBudget budget) {
-        if (!(provider instanceof NativeCraftingProvider nativeProvider) || budget.remainingScaled() == 0
-            || !nativeProvider.supportsCountedBatch(request.pattern())) return 0;
-        long accepted;
-        try {
-            accepted = dispatchCounted(request, nativeProvider, onePower, service, energy, () -> {
-                budget.recordScaledProbe();
-                mark.accept(provider);
-            });
-        } catch (ECOIndeterminateBatchException failure) {
-            accounting.failPermanently(request, "AMBIGUOUS_COUNTED_PROVIDER_OWNERSHIP");
-            return 0;
-        } catch (RuntimeException failure) {
-            accounting.failPermanently(request, "COUNTED_BATCH_SETTLEMENT_FAILURE");
-            throw failure;
-        }
-        if (accepted == 0) return 0;
-        try {
-            accounting.apply(request, scaledResult(request, accepted), () -> {}, provider);
-        } catch (RuntimeException failure) {
-            accounting.failPermanently(request, "POST_ACCEPT_COUNTED_ACCOUNTING_FAILURE");
-            throw failure;
-        }
-        ProgrammableHatchCrafting.completeAcceptedPush(nativeProvider.nativeMedium());
-        return accepted;
-    }
-
-    static long dispatchCounted(ECOCraftingDispatchRequest request, NativeCraftingProvider provider, double onePower,
-        IEnergyGrid service, ECOCraftingEnergyTransaction energy, Runnable markAttempt) {
-        var plan = ECOBatchDispatchPlanning
-            .plan(request, provider, Integer.MAX_VALUE, Long.MAX_VALUE, onePower, service, ECOBatchMode.LINEAR);
-        if (plan == null || plan.craftCount() <= 1) return 0;
-        return ECOBatchExecutor.execute(
-            plan,
-            request.inputs(),
-            request.outputs(),
-            request.remainders(),
-            request.inventory(),
-            request.level(),
-            request.job().link.getCraftingID(),
-            () -> energy.reserve(service, onePower, plan.craftCount()),
-            batch -> {
-                markAttempt.run();
-                int accepted = provider.pushCountedBatch(request.pattern(), request.inputs(), (int) batch.craftCount());
-                return accepted == 0 ? ECOBatchAdmission.rejected() : ECOBatchAdmission.accepted(accepted, false);
-            })
-            .acceptedCrafts();
-    }
-
-    /** Learns from fully inserted chunks; target saturation ends a visit without erasing its successes. */
+    /** One visit of the shared ramp: full pushes double, refusals halve, an occupied target waits a tick. */
     @Nullable
     ECOCraftingDispatchResult tryScaledDispatch(ECOCraftingDispatchRequest request, ICraftingProvider provider,
         ECOBatchDispatchPlanning.Prepared planning, long limit, ProbeState state, ECOCraftingDispatchBudget budget,
@@ -173,23 +122,20 @@ final class ECOProcessingPatternDispatcher {
         if (limit <= 0 || !canVisitScaled(request, provider, state, budget)) return null;
         long tick = budget.tick();
         var nativeProvider = (NativeCraftingProvider) provider;
-        // A plain-blocking interface takes exactly one push per empty target: that push carries the learned size.
-        boolean singlePush = isSinglePushTarget(provider);
-        boolean directBuffer = nativeProvider.hasDirectBatchBuffer();
+        var ramp = state.ramp;
+        if (ramp.begin(tick) == 0L) return null;
         long transportLimit = nativeProvider.scaledProcessingCopyLimit(request.inputs());
-
-        var ramp = state.beginRun(tick, SCALE_PROBE_INTERVAL_TICKS, directBuffer, Math.min(limit, transportLimit));
         IPatternDetails cachedExecutionPattern = null;
         long cachedCopies = 0;
-        while (ramp.owned < limit && budget.remainingScaled() > 0
+        while (ramp.owned() < limit && budget.remainingScaled() > 0
             && budget.canStartSubmission()
             && !provider.isBusy()
             && scaledTransportAllowed(provider)) {
             // Probes are real submissions: accepted chunks already own their share of the remaining order.
-            long maxOffer = Math.min(ramp.offer(limit - ramp.owned), transportLimit);
-            var plan = planning.plan(maxOffer, limit - ramp.owned, onePower, service, ECOBatchMode.LINEAR);
+            long maxOffer = Math.min(ramp.offer(limit - ramp.owned()), transportLimit);
+            var plan = planning.plan(maxOffer, limit - ramp.owned(), onePower, service, ECOBatchMode.LINEAR);
             if (plan == null) {
-                state.nextDispatchTick = tick + 1;
+                ramp.retryNextTick(tick);
                 break;
             }
             long offer = plan.craftCount();
@@ -245,13 +191,10 @@ final class ECOProcessingPatternDispatcher {
             }
             if (admission.status() != ECOBatchAdmission.Status.ACCEPTED) {
                 if (!pushed[0]) break; // Local reservation/materialization failed: no receiver feedback.
-                if (temporarilyUnavailable(provider)) {
-                    // Occupied or locked target: retry next tick with the same size; the one-copy fallback would
-                    // be refused for the same reason.
-                    state.nextDispatchTick = state.nextFallbackTick = tick + 1;
-                    break;
-                }
-                if (ramp.record(offer, 0, false, tick)) continue;
+                // Occupied or locked target: retry next tick with the same size; a one-copy push would be refused too.
+                var visit = temporarilyUnavailable(provider) ? ECONativeBatchDispatch.Visit.OCCUPIED
+                    : ECONativeBatchDispatch.Visit.REJECTED;
+                if (ramp.record(offer, visit, tick)) continue;
                 break;
             }
             try {
@@ -260,14 +203,14 @@ final class ECOProcessingPatternDispatcher {
                 accounting.failPermanently(request, "POST_ACCEPT_PROCESSING_ACCOUNTING_FAILURE");
                 throw failure;
             }
-            if (!ramp.record(offer, admission.acceptedCrafts(), admission.canContinue(), tick)) break;
+            var visit = admission.canContinue() ? ECONativeBatchDispatch.Visit.FULL
+                : ECONativeBatchDispatch.Visit.BUFFERED;
             // Once the offer stops growing, rotate instead of spending the rest of the tick on this receiver.
-            if (ramp.next <= offer || offer < maxOffer
-                || singlePush
+            if (!ramp.record(offer, visit, tick) || offer < maxOffer
                 || request.job().suspended
                 || owner.getJob() != request.job()) break;
         }
-        return ramp.owned > 0 ? scaledResult(request, ramp.owned) : null;
+        return ramp.owned() > 0 ? scaledResult(request, ramp.owned()) : null;
     }
 
     private static ECOCraftingDispatchResult scaledResult(ECOCraftingDispatchRequest request, long copies) {
@@ -277,16 +220,11 @@ final class ECOProcessingPatternDispatcher {
             ECOBatchCraftingHelper.multiply(ECOFastPathStacks.copyCounter(request.remainders()), copies));
     }
 
-    /** Blocking providers retain their own acceptance checks while ECO sizes each push. */
+    /** Live safety checks (blocking mode, crafting lock, single-copy targets) decide; no class is special-cased. */
     static boolean scaledTransportAllowed(ICraftingProvider provider) {
         if (provider instanceof NativeCraftingProvider nativeProvider)
-            return nativeProvider.allowsScaledWhileBlocking() && ECOParallelCraftingProviders.find(provider) == null;
+            return nativeProvider.allowsScaledWhileBlocking();
         return !NativeProviderAdapters.isEnabled(provider);
-    }
-
-    private static boolean isSinglePushTarget(ICraftingProvider provider) {
-        return provider instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeCraftingProvider
-            && ((cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeCraftingProvider) provider).isSinglePushPerVisit();
     }
 
     static boolean temporarilyUnavailable(ICraftingProvider provider) {
@@ -301,106 +239,17 @@ final class ECOProcessingPatternDispatcher {
     // Cache only immutable pattern facts. Live interface settings, target faces and explicit queue ownership
     // have already been checked for this submission, including on a cache hit.
     private static boolean isScalablePattern(IPatternDetails pattern) {
-        return ECOPatternWrappers.unwrap(pattern) == pattern && pattern instanceof NativePatternDetails
-            && pattern.supportsPushInputsToExternalInventory()
-            && pattern.getInputs().length > 0
-            && !pattern.getOutputs()
-                .isEmpty();
+        return ECOPatternWrappers.unwrap(pattern) == pattern && ECONativeBatchDispatch.isBatchablePattern(pattern);
     }
 
     @com.github.bsideup.jabel.Desugar
     private record Eligibility(long tick, boolean supported) {}
 
-    /** History survives visits; growth/recovery flags belong only to the current visit. */
+    /** Per provider and pattern: the shared ramp and the ordinary single-copy pacing both survive visits. */
     static final class ProbeState {
 
         final ECOCraftingDispatchStrategy singles = new ECOCraftingDispatchStrategy();
+        final ECONativeBatchDispatch.Ramp ramp = new ECONativeBatchDispatch.Ramp();
         private Eligibility eligibility;
-        long remembered = 1;
-        long nextProbeTick = Long.MIN_VALUE;
-        long nextDispatchTick = Long.MIN_VALUE;
-        long nextFallbackTick = Long.MIN_VALUE;
-        boolean probed;
-        boolean directBackedOff;
-
-        Run beginRun(long currentTick, long probeInterval, boolean directBuffer, long directTarget) {
-            if (directBuffer && !directBackedOff) {
-                return new Run(Math.max(1L, directTarget), true, probeInterval);
-            }
-            boolean probe = currentTick >= nextProbeTick;
-            long target = probe ? (probed ? doubled(remembered) : remembered) : remembered;
-            // A new provider/pattern starts with the same one-copy proof but may grow immediately.
-            return new Run(target, probe && (probed || remembered == 1), probeInterval);
-        }
-
-        /** Probing views stop growing at Integer.MAX_VALUE; larger counted batches are never shrunk by it. */
-        private static long doubled(long count) {
-            return count >= Integer.MAX_VALUE ? count : Math.min(Integer.MAX_VALUE, count * 2L);
-        }
-
-        final class Run {
-
-            long next = remembered;
-            long owned;
-            final boolean growing;
-            final long probeInterval;
-            boolean backingOff;
-
-            private Run(long target, boolean growing, long probeInterval) {
-                this.next = target;
-                this.growing = growing;
-                this.probeInterval = probeInterval;
-            }
-
-            long offer(long remaining) {
-                return Math.min(next, remaining);
-            }
-
-            /** Returns whether this visit should try another chunk. */
-            boolean record(long offered, long accepted, boolean fullyInserted, long currentTick) {
-                if (accepted <= 0) {
-                    directBackedOff = true;
-                    nextProbeTick = currentTick + probeInterval;
-                    // A target filled by earlier chunks cannot prove that those chunks were too large.
-                    if (owned > 0 || offered < next) {
-                        nextDispatchTick = currentTick + 1;
-                        if (owned > 0 || offered == 1) nextFallbackTick = currentTick + 1;
-                        return false;
-                    }
-                    remembered = next = Math.max(1, offered / 2);
-                    backingOff = true;
-                    if (offered > 1) return true; // Halving strictly decreases to one.
-                    nextFallbackTick = currentTick + 1; // This was already an ordinary one-copy refusal.
-                    nextDispatchTick = currentTick + probeInterval;
-                    nextProbeTick = currentTick + 2 * probeInterval;
-                    return false;
-                }
-                if (accepted != offered || !fullyInserted) {
-                    directBackedOff = true;
-                    if (owned == 0 && offered == next) {
-                        remembered = Math.min(remembered, Math.max(1, Math.min(accepted, offered / 2)));
-                    }
-                    owned += accepted;
-                    nextProbeTick = currentTick + probeInterval;
-                    nextDispatchTick = currentTick + 1;
-                    nextFallbackTick = currentTick + 1;
-                    return false;
-                }
-                owned += accepted;
-                probed = true;
-                if (backingOff) {
-                    remembered = offered;
-                    return false;
-                }
-                remembered = Math.max(remembered, offered);
-                if (growing && offered == next) {
-                    nextProbeTick = currentTick + 1;
-                    next = doubled(offered);
-                } else {
-                    next = remembered;
-                }
-                return true;
-            }
-        }
     }
 }

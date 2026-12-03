@@ -26,7 +26,6 @@ import cn.dancingsnow.neoecoae.api.me.output.ECOCraftingOutputClaimResult;
 import cn.dancingsnow.neoecoae.api.me.output.ECOCraftingOutputClaimSink;
 import cn.dancingsnow.neoecoae.api.me.progress.ECOCraftingProgressSink;
 import cn.dancingsnow.neoecoae.api.me.progress.ECOCraftingProgressView;
-import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProviders;
 import cn.dancingsnow.neoecoae.compat.ae2.ECOProcessingExecutionPattern;
 import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOSingleCraftingExecutor;
 import cn.dancingsnow.neoecoae.crafting.execution.worker.ECOCraftingJobLifecycle;
@@ -355,8 +354,7 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
                 request.job().link.getCraftingID());
         }
 
-        var parallelProvider = ECOParallelCraftingProviders.find(provider);
-        if (parallelProvider != null) {
+        if (provider instanceof cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProvider parallelProvider) {
             // An adapter can appear after eligibility was checked. Never label scaled totals as one craft.
             if (request.pattern() instanceof ECOProcessingExecutionPattern) return false;
             return parallelProvider

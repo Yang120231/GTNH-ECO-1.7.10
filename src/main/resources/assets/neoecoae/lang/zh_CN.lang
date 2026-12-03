@@ -1137,7 +1137,6 @@ neoecoae.configuration.ecoCpuPushTickLimit=CPU 推送 Tick 上限
 neoecoae.configuration.ecoCpuPushTickLimit.tooltip=每个 ECO CPU 每 tick 的普通单份尝试上限，拒收也计入。实际速率按舱室和样板分别学习；已验证的多份批量不消耗单份额度。
 neoecoae.configuration.ecoCpuTickTimeBudgetMs=ECO 派发耗时预算（毫秒）
 neoecoae.configuration.ecoCpuTickTimeBudgetMs.tooltip=每个 ECO CPU 每 tick 的所有派发共用这段时间。到期后不再开始下一轮，已经开始的投料先完成结算。
-neoecoae.configuration.extraDirectBatchMedia=额外允许原子整批投料的样板供应器
 neoecoae.configuration.ecoFastPathCacheSize=快速路径缓存大小
 neoecoae.configuration.ecoFastPathCacheSize.tooltip=每个 ECO 快速路径缓存最多保留的配方条目数量。
 neoecoae.configuration.ecoPlanningMaxMemoryMiB=ECO 规划内存预算（MiB）

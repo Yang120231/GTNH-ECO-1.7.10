@@ -4,55 +4,31 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.function.Predicate;
 
-import net.minecraft.inventory.InventoryCrafting;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraftforge.common.util.ForgeDirection;
 
 import appeng.api.networking.crafting.ICraftingMedium;
 import appeng.api.networking.crafting.ICraftingPatternDetails;
 import appeng.api.parts.IPartHost;
-import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
 import cn.dancingsnow.neoecoae.platform.gt.NativeGregTech;
 
-/** Optional native contracts; no Programmable Hatches classes are linked when the mod is absent. */
+/**
+ * Optional native contracts (instant circuits, single-copy targets); no Programmable Hatches classes are linked when
+ * the mod is absent.
+ */
 public final class ProgrammableHatchCrafting {
 
     private static final String META = "reobf.proghatches.gt.metatileentity.";
-    private static final String HATCH = META + "PatternDualInputHatch";
-    private static final String SLAVE = META + "PatternDualInputHatchInventoryMappingSlave";
     private static final String SMALL_CIRCUIT = META + "ProgrammingCircuitProvider";
     private static final String LARGE_CIRCUIT = META + "multi.LargeProgrammingCircuitProvider";
     private static final String CIRCUIT_PATTERN = SMALL_CIRCUIT + "$CircuitProviderPatternDetial";
     private static final String INSTANT = "reobf.proghatches.eucrafting.IInstantCompletable";
-    private static final String MULTIPLIER = HATCH + "$DA";
+    private static final String MULTIPLIER = META + "PatternDualInputHatch$DA";
     private static final ClassValue<DispatchAccess> DISPATCH = new ClassValue<>() {
 
         @Override
         protected DispatchAccess computeValue(Class<?> type) {
-            Method batch = null;
-            Method master = null;
-            boolean smallCircuit = isType(type, SMALL_CIRCUIT);
-            boolean circuit = smallCircuit || isType(type, LARGE_CIRCUIT);
-            if (circuit || isType(type, HATCH) || isType(type, SLAVE)) {
-                batch = method(
-                    type,
-                    "pushPatternMulti",
-                    int[].class,
-                    ICraftingPatternDetails.class,
-                    InventoryCrafting.class,
-                    int.class);
-                if (batch != null) {
-                    String owner = batch.getDeclaringClass()
-                        .getName();
-                    if (SLAVE.equals(owner)) master = method(type, "getMaster", null);
-                    else if (!HATCH.equals(owner) && !circuit) batch = null;
-                }
-            }
             return new DispatchAccess(
-                batch,
-                master,
-                circuit,
-                smallCircuit,
                 hasInterface(type, INSTANT) ? method(type, "complete", void.class) : null,
                 isType(type, LARGE_CIRCUIT) ? method(type, "instant", boolean.class) : null);
         }
@@ -91,48 +67,6 @@ public final class ProgrammableHatchCrafting {
             return false;
         }
         return NativeGregTech.isActiveMachine(medium);
-    }
-
-    public static boolean supportsCountedBatch(ICraftingMedium medium, ICraftingPatternDetails pattern,
-        boolean linearProcessing) {
-        DispatchAccess access = DISPATCH.get(medium.getClass());
-        if (access.batch() == null) return false;
-        if (access.circuit()) {
-            return isCircuitPattern(pattern)
-                && (!access.smallCircuit() || pattern.getCondensedAEOutputs()[0].getStackSize() == 1);
-        }
-        if (!linearProcessing) return false;
-        if (access.master() == null) return HATCH.equals(
-            access.batch()
-                .getDeclaringClass()
-                .getName());
-        try {
-            Object master = access.master()
-                .invoke(medium);
-            Method masterBatch = master == null ? null
-                : DISPATCH.get(master.getClass())
-                    .batch();
-            return masterBatch != null && HATCH.equals(
-                masterBatch.getDeclaringClass()
-                    .getName());
-        } catch (ReflectiveOperationException unavailable) {
-            return false;
-        }
-    }
-
-    public static int pushCountedBatch(ICraftingMedium medium, ICraftingPatternDetails pattern, InventoryCrafting table,
-        int offered) {
-        try {
-            int[] receipt = (int[]) DISPATCH.get(medium.getClass())
-                .batch()
-                .invoke(medium, pattern, table, offered);
-            if (receipt != null && (receipt.length == 1 || receipt.length == 2 && receipt[0] == receipt[1])
-                && receipt[0] >= 0
-                && receipt[0] <= offered) return receipt[0];
-            throw new ECOIndeterminateBatchException("Unsupported Programmable Hatches ownership receipt", null);
-        } catch (ReflectiveOperationException failure) {
-            throw new ECOIndeterminateBatchException("Programmable Hatches batch ownership is uncertain", failure);
-        }
     }
 
     public static void completeAcceptedPush(ICraftingMedium medium) {
@@ -204,6 +138,5 @@ public final class ProgrammableHatchCrafting {
     private record MultiplierFields(Field pattern, Field multiplier) {}
 
     @com.github.bsideup.jabel.Desugar
-    private record DispatchAccess(Method batch, Method master, boolean circuit, boolean smallCircuit, Method complete,
-        Method instant) {}
+    private record DispatchAccess(Method complete, Method instant) {}
 }

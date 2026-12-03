@@ -35,7 +35,11 @@ import appeng.util.inv.MEInventoryCrafting;
 import appeng.util.item.AEItemStack;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
 import cn.dancingsnow.neoecoae.compat.proghatches.ProgrammableHatchCrafting;
+import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission;
+import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchExecutor;
+import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchMode;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.ECONativeBatchDispatch;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingService;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeCraftingProvider;
@@ -52,8 +56,8 @@ import cpw.mods.fml.common.FMLCommonHandler;
  * <p>
  * Such a job must behave exactly like it would on a native crafting CPU with as many co-processors as the ECO host
  * pools: the native medium list, busy/blocking checks, round-robin, substitution, tunnel expansion, power, fake
- * crafting and the three-tick operation window are all reproduced here. Explicitly counted native submissions
- * share ECO's resource settlement without enabling scaled probes or FastPath for these jobs.
+ * crafting and the three-tick operation window are all reproduced here. Linear processing pushes to real media go
+ * through {@link ECONativeBatchDispatch} with the same adaptive doubling as ECO-planned jobs; FastPath stays off.
  * </p>
  */
 final class ECOVanillaCraftingExecutor {
@@ -102,6 +106,9 @@ final class ECOVanillaCraftingExecutor {
     private final HashSet<ICraftingMedium> knownBusyMediums = new HashSet<>();
     private final HashMap<ICraftingPatternDetails, List<ICraftingMedium>> parallelismProvider = new HashMap<>();
     private final Map<IPatternDetails, ECOExecutionTaskProgress> workableTasks = new LinkedHashMap<>();
+    /** Adaptive copy count per medium and pattern, shared logic with ECO-planned jobs; kept across ticks. */
+    private final Map<ICraftingMedium, Map<ICraftingPatternDetails, ECONativeBatchDispatch.Ramp>> ramps =
+        new java.util.IdentityHashMap<>();
     private int remainingOperations;
     private boolean somethingChanged;
     /*
@@ -132,6 +139,7 @@ final class ECOVanillaCraftingExecutor {
         knownBusyMediums.clear();
         parallelismProvider.clear();
         workableTasks.clear();
+        ramps.clear();
         fuzzyView = null;
         finalPatternJob = null;
         finalPattern = null;
@@ -266,11 +274,29 @@ final class ECOVanillaCraftingExecutor {
 
                     var published = rebound.getOrDefault(medium, (NativePatternDetails) pattern);
                     var liveDetails = published.nativeDetails();
+                    // A final push to a fake-crafting interface must stay native so the card is honoured.
                     if (craftingInventory == null && progress.value > 1
                         && !job.vanillaFakeCrafting
-                        && NativeCraftingProvider.supportsCountedBatch(medium, published)) {
-                        long accepted = tryCountedPush(job, published, medium, progress.value, eg, cc, world);
+                        && !(traits.isFakeCraftingMode(medium) && isFinalPattern(job, details))
+                        && ECONativeBatchDispatch.canBatch(medium, published)) {
+                        var ramp = ramp(medium, details);
+                        long tick = world.getTotalWorldTime();
+                        long accepted = tryBatchPush(
+                            job,
+                            published,
+                            medium,
+                            ramp,
+                            tick,
+                            progress.value,
+                            eg,
+                            cc,
+                            world);
                         if (job.suspended) return;
+                        if (accepted == 0 && !ramp.canFallback(tick)) {
+                            // Occupied, or already refused one copy this tick: retried next tick.
+                            sr = medium.getScheduledReason();
+                            continue;
+                        }
                         if (accepted > 0) {
                             somethingChanged = true;
                             remainingOperations--;
@@ -474,8 +500,20 @@ final class ECOVanillaCraftingExecutor {
         return upgrades > 0 ? base * Math.pow(4.0, upgrades) : base;
     }
 
-    private long tryCountedPush(ExecutingCraftingJob job, NativePatternDetails pattern, ICraftingMedium medium,
-        long crafts, IEnergyGrid service, CraftingGridCache cache, World world) {
+    private ECONativeBatchDispatch.Ramp ramp(ICraftingMedium medium, ICraftingPatternDetails details) {
+        return ramps.computeIfAbsent(medium, ignored -> new java.util.IdentityHashMap<>())
+            .computeIfAbsent(details, ignored -> new ECONativeBatchDispatch.Ramp());
+    }
+
+    /**
+     * One visit of the shared adaptive ramp (the same {@link ECONativeBatchDispatch} ECO-planned jobs use): a fully
+     * taken push doubles, a refused one halves, an occupied target waits a tick. The whole visit costs one native
+     * operation, like one native push. Returns the copies the medium now owns.
+     */
+    private long tryBatchPush(ExecutingCraftingJob job, NativePatternDetails pattern, ICraftingMedium medium,
+        ECONativeBatchDispatch.Ramp ramp, long tick, long crafts, IEnergyGrid service, CraftingGridCache cache,
+        World world) {
+        if (ramp.begin(tick) == 0L) return 0;
         var details = pattern.nativeDetails();
         var inputs = new ArrayList<KeyCounter>();
         if (!NativePatternDetails.mightHaveEmptyInputs(details)) {
@@ -504,23 +542,54 @@ final class ECOVanillaCraftingExecutor {
             host.getInventory(),
             world);
         var provider = new NativeCraftingProvider(medium, java.util.Collections.singletonList(pattern));
+        var planning = ECOBatchDispatchPlanning.prepare(request, provider);
+        double onePower = mediumPower(medium, CraftingCpuHelper.calculatePatternPower(perCopy));
+        long transportLimit = ECONativeBatchDispatch.copyLimit(perCopy);
         try {
-            return ECOProcessingPatternDispatcher.dispatchCounted(
-                request,
-                provider,
-                mediumPower(medium, CraftingCpuHelper.calculatePatternPower(perCopy)),
-                service,
-                energy,
-                () -> {});
+            while (ramp.owned() < crafts && !medium.isBusy()) {
+                long maxOffer = Math.min(ramp.offer(crafts - ramp.owned()), transportLimit);
+                var plan = planning.plan(maxOffer, crafts - ramp.owned(), onePower, service, ECOBatchMode.LINEAR);
+                if (plan == null) {
+                    ramp.retryNextTick(tick);
+                    break;
+                }
+                long offer = plan.craftCount();
+                var visit = new ECONativeBatchDispatch.Visit[1];
+                var admission = ECOBatchExecutor.execute(
+                    plan,
+                    request.inputs(),
+                    request.outputs(),
+                    request.remainders(),
+                    request.inventory(),
+                    world,
+                    job.link.getCraftingID(),
+                    () -> energy.reserve(service, onePower, plan.craftCount()),
+                    batch -> {
+                        visit[0] = ECONativeBatchDispatch
+                            .dispatch(medium, pattern, batch.inputCounters(), batch.craftCount());
+                        return switch (visit[0]) {
+                            case FULL -> ECOBatchAdmission.accepted(batch.craftCount(), true);
+                            case BUFFERED -> ECOBatchAdmission.accepted(batch.craftCount(), false);
+                            default -> ECOBatchAdmission.rejected();
+                        };
+                    });
+                // Local reservation or materialization failed: the medium gave no feedback.
+                if (visit[0] == null) break;
+                if (!ramp.record(offer, visit[0], tick) || admission.status() == ECOBatchAdmission.Status.ACCEPTED
+                    && offer < maxOffer
+                    || job.suspended
+                    || host.getJob() != job) break;
+            }
         } catch (ECOIndeterminateBatchException failure) {
-            job.failPermanently("AMBIGUOUS_VANILLA_COUNTED_PROVIDER_OWNERSHIP");
+            job.failPermanently("AMBIGUOUS_VANILLA_BATCH_PROVIDER_OWNERSHIP");
             host.markCpuDirty();
             return 0;
         } catch (RuntimeException failure) {
-            job.failPermanently("VANILLA_COUNTED_BATCH_SETTLEMENT_FAILURE");
+            job.failPermanently("VANILLA_BATCH_SETTLEMENT_FAILURE");
             host.markCpuDirty();
             throw failure;
         }
+        return ramp.owned();
     }
 
     private boolean canCraft(ICraftingPatternDetails details, List<IAEStack<?>> condensedInputs, World world) {

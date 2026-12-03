@@ -8,7 +8,7 @@ import org.jetbrains.annotations.Nullable;
 
 import appeng.api.networking.energy.IEnergyGrid;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
-import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProviders;
+import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProvider;
 import cn.dancingsnow.neoecoae.compat.proghatches.ProgrammableHatchCrafting;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchExecutor;
@@ -49,7 +49,7 @@ final class ECOCraftingProviderDispatcher {
         ECOProcessingPatternDispatcher.ProbeState feedback) {
         if (budget.canAttemptOrdinary() && feedback.singles.canSubmitSingle(budget.tick())) return true;
         return processing.mayAttemptScaled(provider, pattern, budget) || !NativeProviderAdapters.isEnabled(provider)
-            && (fastPath.supportsBatch(provider) || ECOParallelCraftingProviders.find(provider) != null);
+            && (fastPath.supportsBatch(provider) || provider instanceof ECOParallelCraftingProvider);
     }
 
     /**
@@ -123,30 +123,20 @@ final class ECOCraftingProviderDispatcher {
             var liveRequest = withAllowedCrafts(request, remainingCrafts);
             var feedback = traversal.feedback(provider);
             boolean blocking = NativeProviderAdapters.isEnabled(provider);
-            if (totalAccepted == 0L) {
-                if (!blocking && liveRequest.job().exactOrder) {
-                    var exact = cappedLimit == Long.MAX_VALUE
-                        ? fastPath
-                            .tryExactDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt)
-                        : fastPath.tryExactDispatch(
-                            liveRequest,
-                            provider,
-                            singlePower,
-                            energyService,
-                            markProviderAttempt,
-                            cappedLimit);
-                    if (exact != null) return Result.accepted(
-                        cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan.bounded(exact),
-                        true);
-                    if (liveRequest.job().suspended || !budget.canStartSubmission()) return Result.none();
-                }
-                long counted = processing
-                    .tryCountedDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt, budget);
-                if (counted > 0) {
-                    liveRequest.job()
-                        .clearSingleProcessingReason(liveRequest.pattern());
-                    return Result.accepted(counted, true);
-                }
+            if (totalAccepted == 0L && !blocking && liveRequest.job().exactOrder) {
+                var exact = cappedLimit == Long.MAX_VALUE
+                    ? fastPath
+                        .tryExactDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt)
+                    : fastPath.tryExactDispatch(
+                        liveRequest,
+                        provider,
+                        singlePower,
+                        energyService,
+                        markProviderAttempt,
+                        cappedLimit);
+                if (exact != null) return Result.accepted(
+                    cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan.bounded(exact),
+                    true);
                 if (liveRequest.job().suspended || !budget.canStartSubmission()) return Result.none();
             }
 
@@ -159,8 +149,8 @@ final class ECOCraftingProviderDispatcher {
                     // Exhausted submissions pause this pattern until the next tick; the provider did not fail.
                     continue;
                 }
-                if (budget.tick() < feedback.nextFallbackTick) continue;
-                if (budget.tick() >= feedback.nextDispatchTick) {
+                if (!feedback.ramp.canFallback(budget.tick())) continue;
+                if (feedback.ramp.canDispatch(budget.tick())) {
                     var planning = ECOBatchDispatchPlanning.prepare(liveRequest, provider);
                     long dispatchable = remainingCrafts;
                     if (dispatchable > 1 && traversal.hasUninspectedProviders()) {
@@ -205,7 +195,7 @@ final class ECOCraftingProviderDispatcher {
                         if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
                     }
                     // Refused because the target is occupied or locked: a one-copy push would be refused too.
-                    if (budget.tick() < feedback.nextFallbackTick || !budget.hasTime()) continue;
+                    if (!feedback.ramp.canFallback(budget.tick()) || !budget.hasTime()) continue;
                 }
                 // A scaled adapter is an optimization boundary. Its eligibility can be
                 // valid while the live target rejects the current offer (stale target,
@@ -337,8 +327,7 @@ final class ECOCraftingProviderDispatcher {
     private Result tryDispatchOrdinaryBatch(ECOCraftingDispatchRequest request, ICraftingProvider provider,
         double singlePower, IEnergyGrid energyService, ECOCraftingDispatchBudget budget,
         Consumer<ICraftingProvider> markProviderAttempt) {
-        var parallelProvider = ECOParallelCraftingProviders.find(provider);
-        if (parallelProvider == null) {
+        if (!(provider instanceof ECOParallelCraftingProvider parallelProvider)) {
             return null;
         }
 

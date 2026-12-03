@@ -5,7 +5,6 @@ import com.gtnewhorizon.gtnhlib.config.ConfigException;
 import com.gtnewhorizon.gtnhlib.config.ConfigurationManager;
 
 import cn.dancingsnow.neoecoae.NeoECOAE;
-import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativeProcessingAccess;
 
 /**
  * The locked NEConfig defaults and ranges, declared through GTNHLib's config system. Categories and keys match the
@@ -23,11 +22,6 @@ public final class PlanningSettings {
 
     public static void register() throws ConfigException {
         for (Class<?> category : CATEGORIES) ConfigurationManager.registerConfig(category);
-        for (String name : Crafting.extraDirectBatchMedia) {
-            if (!NativeProcessingAccess.declareBatchMedium(name, true))
-                org.apache.logging.log4j.LogManager.getLogger(NeoECOAE.MODID)
-                    .warn("Ignoring invalid extraDirectBatchMedia class name: {}", name);
-        }
         cn.dancingsnow.neoecoae.compat.ae2.keyreuse.KeyReuse.configure(KeyReuse.enabled);
     }
 
@@ -163,13 +157,6 @@ public final class PlanningSettings {
         @Config.RangeInt(min = 0, max = 1_000)
         @Config.LangKey("neoecoae.configuration.vanillaCpuTickTimeBudgetMs")
         public static int vanillaCpuTickTimeBudgetMs = 0;
-
-        @Config.Comment("Additional native medium classes verified to atomically accept whole scaled processing inputs. "
-            + "Inherited pushPattern implementations are included; overrides are not. A wrong declaration can lose materials.")
-        @Config.DefaultStringList({})
-        @Config.RequiresMcRestart
-        @Config.LangKey("neoecoae.configuration.extraDirectBatchMedia")
-        public static String[] extraDirectBatchMedia = {};
 
         @Config.Comment("Verified source recipe cache limit")
         @Config.DefaultInt(512)
