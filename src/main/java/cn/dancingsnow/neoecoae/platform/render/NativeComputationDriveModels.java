@@ -47,7 +47,7 @@ final class NativeComputationDriveModels {
         }
     }
 
-    void render(ECOComputationDriveBlockEntity drive, BlockState state, ModelFacing facing, Map<String, IIcon> icons,
+    boolean render(ECOComputationDriveBlockEntity drive, BlockState state, ModelFacing facing, Map<String, IIcon> icons,
         IBlockAccess world, int x, int y, int z, Block block, RenderBlocks renderer) {
         boolean formed = state.getValue(NativeMachineBlock.FORMED);
         int driveTier = drive.getRenderTier();
@@ -55,7 +55,8 @@ final class NativeComputationDriveModels {
         boolean connected = formed && memory != null
             && driveTier >= memory.tier()
                 .getTier();
-        if (memory != null) EcoModelRenderer.renderWorld(
+        boolean rendered = false;
+        if (memory != null) rendered |= EcoModelRenderer.renderWorld(
             cells[tierIndex(
                 memory.tier()
                     .getTier())][connected ? 1 : 0],
@@ -67,10 +68,10 @@ final class NativeComputationDriveModels {
             z,
             block,
             renderer);
-        if (!formed) return;
+        if (!formed) return rendered;
         int cableTier = connected ? memory.tier()
             .getTier() : driveTier;
-        EcoModelRenderer.renderWorld(
+        rendered |= EcoModelRenderer.renderWorld(
             cables[tierIndex(cableTier)][connected ? 1 : 0][drive.isLowerDrive() ? 1 : 0],
             facing,
             icons,
@@ -80,6 +81,7 @@ final class NativeComputationDriveModels {
             z,
             block,
             renderer);
+        return rendered;
     }
 
     private static int tierIndex(int tier) {

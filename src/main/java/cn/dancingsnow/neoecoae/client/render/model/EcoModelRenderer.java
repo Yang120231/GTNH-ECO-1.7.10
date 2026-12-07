@@ -26,22 +26,23 @@ public final class EcoModelRenderer {
 
     private EcoModelRenderer() {}
 
-    public static void renderWorld(BakedEcoModel model, ModelFacing facing, Map<String, IIcon> icons,
+    public static boolean renderWorld(BakedEcoModel model, ModelFacing facing, Map<String, IIcon> icons,
         IBlockAccess world, int x, int y, int z, Block block) {
-        renderWorld(model, facing, icons, world, x, y, z, block, null);
+        return renderWorld(model, facing, icons, world, x, y, z, block, null);
     }
 
-    public static void renderWorld(BakedEcoModel model, ModelFacing facing, Map<String, IIcon> icons,
+    public static boolean renderWorld(BakedEcoModel model, ModelFacing facing, Map<String, IIcon> icons,
         IBlockAccess world, int x, int y, int z, Block block, RenderBlocks renderer) {
         Tessellator tessellator = Tessellator.instance;
         // Chunk meshes use a separate pass from entity/TESR rendering. The entity
         // pass (MinecraftForgeClient.getRenderPass()) is normally -1 during baking.
         ModelRenderLayer renderLayer = ModelRenderLayer.fromRenderPass(ForgeHooksClient.getWorldRenderPass());
         List<BakedQuad> quads = model.getQuads(facing, renderLayer);
-        if (quads.isEmpty()) return;
+        if (quads.isEmpty()) return false;
         int checkedSides = 0;
         int culledSides = 0;
         int internalBrightness = -1;
+        boolean rendered = false;
         tessellator.addTranslation(x, y, z);
         try {
             for (BakedQuad quad : quads) {
@@ -82,10 +83,12 @@ public final class EcoModelRenderer {
                 } else {
                     submitQuad(tessellator, quad, icon);
                 }
+                rendered = true;
             }
         } finally {
             tessellator.addTranslation(-x, -y, -z);
         }
+        return rendered;
     }
 
     public static void renderInventoryBlock(BakedEcoModel model, Map<String, IIcon> icons) {

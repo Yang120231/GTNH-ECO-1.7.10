@@ -104,8 +104,7 @@ public final class NativeMaterialBlockRendering implements ISimpleBlockRendering
     public boolean renderWorldBlock(IBlockAccess world, int x, int y, int z, Block block, int modelId,
         RenderBlocks renderer) {
         var mesh = required(block);
-        EcoModelRenderer.renderWorld(mesh.model, ModelFacing.NORTH, mesh.icons, world, x, y, z, block, renderer);
-        return true;
+        return EcoModelRenderer.renderWorld(mesh.model, ModelFacing.NORTH, mesh.icons, world, x, y, z, block, renderer);
     }
 
     @Override

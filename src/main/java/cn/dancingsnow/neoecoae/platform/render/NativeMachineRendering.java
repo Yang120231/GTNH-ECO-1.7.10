@@ -150,19 +150,19 @@ public final class NativeMachineRendering implements ISimpleBlockRenderingHandle
             : machine.fromMetadata(world.getBlockMetadata(x, y, z));
         if (state == null || !state.is(block)) state = machine.fromMetadata(world.getBlockMetadata(x, y, z));
         BlockModels models = required(block);
-        if (models.isHidden(state)) return true;
+        if (models.isHidden(state)) return false;
         Variant variant = models.select(state);
         String model = variant.model;
         if (model.equals("neoecoae:block/builtin/eco_drive"))
             model = state.getValue(NativeMachineBlock.HAS_CELL) ? "neoecoae:block/eco_drive_full"
                 : "neoecoae:block/eco_drive_empty";
-        EcoModelRenderer
+        boolean rendered = EcoModelRenderer
             .renderWorld(models.meshes.get(model), variant.facing, models.icons, world, x, y, z, block, renderer);
         if (tile instanceof ECODriveBlockEntity) {
             var cell = ((ECODriveBlockEntity) tile).getCellStack();
             if (!cn.dancingsnow.neoecoae.platform.minecraft.ItemStacks.isEmpty(cell)) {
                 String cellModel = "neoecoae:block/" + CELLS.getOrDefault(cell.getItem(), "cell/storage_cell_default");
-                EcoModelRenderer.renderWorld(
+                rendered |= EcoModelRenderer.renderWorld(
                     models.meshes.get(cellModel),
                     variant.facing,
                     models.icons,
@@ -175,7 +175,7 @@ public final class NativeMachineRendering implements ISimpleBlockRenderingHandle
             }
         }
         if (tile instanceof ECOComputationDriveBlockEntity && models.computationDrive != null)
-            models.computationDrive.render(
+            rendered |= models.computationDrive.render(
                 (ECOComputationDriveBlockEntity) tile,
                 state,
                 variant.facing,
@@ -186,7 +186,7 @@ public final class NativeMachineRendering implements ISimpleBlockRenderingHandle
                 z,
                 block,
                 renderer);
-        return true;
+        return rendered;
     }
 
     private static BlockModels required(Block block) {
