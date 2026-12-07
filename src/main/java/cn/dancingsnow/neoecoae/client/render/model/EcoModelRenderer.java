@@ -45,6 +45,14 @@ public final class EcoModelRenderer {
         tessellator.addTranslation(x, y, z);
         try {
             for (BakedQuad quad : quads) {
+                boolean pbrTopCap = quad.isPbrSuppressedOverlay()
+                    && PbrMergedTextures.shouldUseMerged(quad.getPbrMergedTexture())
+                    && icons.containsKey(quad.getPbrMergedTexture());
+                // Non-emissive layer badges (_layer_) and dim unlit bars are already baked into the merged base;
+                // emissive light overlays remain as a crisp bright top-cap over the darker POM-extruded sidewalls.
+                if (pbrTopCap && !quad.isFullBright()) {
+                    continue;
+                }
                 if (quad.isCullable()) {
                     int side = 1 << quad.getCullDirection()
                         .ordinal();
@@ -69,7 +77,11 @@ public final class EcoModelRenderer {
                 ForgeDirection normal = quad.getNormal();
                 tessellator.setNormal(normal.offsetX, normal.offsetY, normal.offsetZ);
                 tessellator.setColorOpaque_F(shade, shade, shade);
-                submitQuad(tessellator, quad, icon);
+                if (pbrTopCap) {
+                    submitQuadOffset(tessellator, quad, icon, normal, 0.0005D);
+                } else {
+                    submitQuad(tessellator, quad, icon);
+                }
             }
         } finally {
             tessellator.addTranslation(-x, -y, -z);
@@ -98,6 +110,11 @@ public final class EcoModelRenderer {
     private static IIcon getWorldIcon(BakedQuad quad, Map<String, IIcon> icons, RenderBlocks renderer) {
         if (renderer != null && renderer.hasOverrideBlockTexture()) {
             return renderer.overrideBlockTexture;
+        }
+        String merged = quad.getPbrMergedTexture();
+        if (merged != null && !quad.isPbrSuppressedOverlay() && PbrMergedTextures.shouldUseMerged(merged)) {
+            IIcon mergedIcon = icons.get(merged);
+            if (mergedIcon != null) return mergedIcon;
         }
         return icons.get(quad.getTexture());
     }
@@ -172,7 +189,18 @@ public final class EcoModelRenderer {
         Tessellator tessellator = Tessellator.instance;
         tessellator.startDrawingQuads();
         for (BakedQuad quad : quads) {
-            IIcon icon = icons.get(quad.getTexture());
+            if (quad.isPbrSuppressedOverlay() && PbrMergedTextures.shouldUseMerged(quad.getPbrMergedTexture())
+                && icons.containsKey(quad.getPbrMergedTexture())) {
+                continue;
+            }
+            IIcon icon = null;
+            String merged = quad.getPbrMergedTexture();
+            if (merged != null && !quad.isPbrSuppressedOverlay() && PbrMergedTextures.shouldUseMerged(merged)) {
+                icon = icons.get(merged);
+            }
+            if (icon == null) {
+                icon = icons.get(quad.getTexture());
+            }
             if (icon == null) {
                 continue;
             }
@@ -194,6 +222,23 @@ public final class EcoModelRenderer {
                 vertices[i][0],
                 vertices[i][1],
                 vertices[i][2],
+                icon.getInterpolatedU(uv[i][0]),
+                icon.getInterpolatedV(uv[i][1]));
+        }
+    }
+
+    private static void submitQuadOffset(Tessellator tessellator, BakedQuad quad, IIcon icon, ForgeDirection normal,
+        double eps) {
+        double ox = normal.offsetX * eps;
+        double oy = normal.offsetY * eps;
+        double oz = normal.offsetZ * eps;
+        double[][] vertices = quad.getVertices();
+        double[][] uv = quad.getUv();
+        for (int i = 0; i < vertices.length; i++) {
+            tessellator.addVertexWithUV(
+                vertices[i][0] + ox,
+                vertices[i][1] + oy,
+                vertices[i][2] + oz,
                 icon.getInterpolatedU(uv[i][0]),
                 icon.getInterpolatedV(uv[i][1]));
         }

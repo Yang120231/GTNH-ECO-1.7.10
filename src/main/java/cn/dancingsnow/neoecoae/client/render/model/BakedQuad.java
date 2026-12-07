@@ -19,10 +19,30 @@ public class BakedQuad {
     private final double sampleY;
     private final double sampleZ;
     private final ModelRenderLayer renderLayer;
+    private final String pbrMergedTexture;
+    private final boolean pbrSuppressedOverlay;
 
     public BakedQuad(String texture, String cullFace, ForgeDirection cullDirection, ForgeDirection normal,
         double[][] vertices, double[][] uv, boolean fullBright, boolean shade, boolean boundaryFace,
         ModelRenderLayer renderLayer) {
+        this(
+            texture,
+            cullFace,
+            cullDirection,
+            normal,
+            vertices,
+            uv,
+            fullBright,
+            shade,
+            boundaryFace,
+            renderLayer,
+            null,
+            false);
+    }
+
+    public BakedQuad(String texture, String cullFace, ForgeDirection cullDirection, ForgeDirection normal,
+        double[][] vertices, double[][] uv, boolean fullBright, boolean shade, boolean boundaryFace,
+        ModelRenderLayer renderLayer, String pbrMergedTexture, boolean pbrSuppressedOverlay) {
         this.texture = texture;
         this.cullFace = cullFace;
         this.cullDirection = cullDirection;
@@ -38,6 +58,24 @@ public class BakedQuad {
         this.sampleY = sampleCoordinate(vertices, 1);
         this.sampleZ = sampleCoordinate(vertices, 2);
         this.renderLayer = renderLayer;
+        this.pbrMergedTexture = pbrMergedTexture;
+        this.pbrSuppressedOverlay = pbrSuppressedOverlay;
+    }
+
+    public BakedQuad withPbrMerged(String mergedTexture, boolean suppressedOverlay) {
+        return new BakedQuad(
+            this.texture,
+            this.cullFace,
+            this.cullDirection,
+            this.normal,
+            this.vertices,
+            this.uv,
+            this.fullBright,
+            this.shade,
+            this.boundaryFace,
+            this.renderLayer,
+            mergedTexture,
+            suppressedOverlay);
     }
 
     public String getTexture() {
@@ -94,6 +132,14 @@ public class BakedQuad {
 
     public ModelRenderLayer getRenderLayer() {
         return this.renderLayer;
+    }
+
+    public String getPbrMergedTexture() {
+        return this.pbrMergedTexture;
+    }
+
+    public boolean isPbrSuppressedOverlay() {
+        return this.pbrSuppressedOverlay;
     }
 
     private static double sampleCoordinate(double[][] vertices, int axis) {

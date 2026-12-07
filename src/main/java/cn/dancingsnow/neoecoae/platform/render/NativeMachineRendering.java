@@ -244,12 +244,19 @@ public final class NativeMachineRendering implements ISimpleBlockRenderingHandle
         }
 
         void registerTextures(BakedEcoModel mesh, IIconRegister register) {
+            cn.dancingsnow.neoecoae.client.render.model.PbrMergedTextures.invalidateResourceCache();
             for (var quad : mesh.getQuads(ModelFacing.NORTH)) {
                 String texture = quad.getTexture();
                 if (texture.startsWith("#"))
                     throw new IllegalArgumentException("Unresolved source texture: " + texture);
                 if (!icons.containsKey(texture))
                     icons.put(texture, register.registerIcon(texture.replace(":block/", ":")));
+                String merged = quad.getPbrMergedTexture();
+                if (merged != null && !icons.containsKey(merged)) {
+                    IIcon mergedIcon = cn.dancingsnow.neoecoae.client.render.model.PbrMergedTextures
+                        .registerIfPbrPresent(merged, register);
+                    if (mergedIcon != null) icons.put(merged, mergedIcon);
+                }
             }
         }
 
