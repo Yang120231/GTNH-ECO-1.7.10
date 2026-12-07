@@ -33,8 +33,8 @@ public final class NativeGuidePage {
             .getSide()
             .isClient() ? clientLanguage() : "en_US";
         String folder = language.toLowerCase(java.util.Locale.ROOT)
-            .startsWith("zh_") ? "_zh_cn/" : "";
-        String path = "/assets/neoecoae/ae2guide/" + folder + "neoecoae_intro/" + page + ".md";
+            .startsWith("zh_") ? "_zh_cn/" : "_en_us/";
+        String path = "/assets/neoecoae/guidenh/" + folder + "neoecoae_intro/" + page + ".md";
         var stream = NativeGuidePage.class.getResourceAsStream(path);
         if (stream == null) throw new IllegalArgumentException("Missing bundled guide " + path);
         String text;

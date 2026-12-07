@@ -1,0 +1,20 @@
+// Add any additional repositories for your dependencies here.
+
+repositories {
+    exclusiveContent {
+        forRepository { mavenCentral() }
+        filter {
+            includeModule("org.jetbrains", "annotations")
+        }
+    }
+    exclusiveContent {
+        forRepository {
+            maven {
+                url = uri("https://jitpack.io")
+            }
+        }
+        filter {
+            includeModule("com.github.Towdium", "PinIn")
+        }
+    }
+}
