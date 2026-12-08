@@ -10,6 +10,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.PatternRun;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /**
  * Complete answer of one single-pattern net growth evaluation.
@@ -99,21 +100,21 @@ public record SinglePatternGrowthResult(SinglePatternGrowthStatus status, Reason
             0,
             0,
             0,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.listOf(),
             diagnostic,
             PlannerAmount.ZERO,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf());
     }
 
     @Nullable

@@ -115,7 +115,7 @@ public final class PlannerAmount implements Comparable<PlannerAmount> {
         return subtract(of(other));
     }
 
-    private PlannerAmount negate() {
+    public PlannerAmount negate() {
         if (isWide()) return of(wideValue.negate());
         if (magnitude != null) return signed(!negative, magnitude);
         return fastValue == Long.MIN_VALUE ? signed(false, LONG_MIN_MAGNITUDE) : of(-fastValue);
@@ -221,6 +221,11 @@ public final class PlannerAmount implements Comparable<PlannerAmount> {
 
     public boolean fitsLong() {
         return magnitude == null && wideValue == null;
+    }
+
+    /** Bounded compatibility view only; never use it as a planning quantity. */
+    public long longValueSaturated() {
+        return fitsLong() ? longValueExact() : signum() < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
     }
 
     public long longValueExact() {

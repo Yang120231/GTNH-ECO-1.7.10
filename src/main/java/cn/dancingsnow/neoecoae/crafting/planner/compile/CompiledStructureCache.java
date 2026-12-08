@@ -10,6 +10,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.graph.CondensationGraph;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingService;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.PatternRuntime;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 import cn.dancingsnow.neoecoae.platform.minecraft.ResourceLocation;
 
 /** Bounded cross-order structural reuse. Inventory, numeric choices and search budgets are never cached. */
@@ -20,7 +21,14 @@ public final class CompiledStructureCache {
     private static final List<Entry> ENTRIES = new ArrayList<>();
 
     @com.github.bsideup.jabel.Desugar
-    public record Structure(CompiledNetwork network, CondensationGraph condensation) {}
+    public record Structure(CompiledNetwork network, CondensationGraph condensation,
+        cn.dancingsnow.neoecoae.crafting.planner.route.AcyclicRoutePlan ordinaryRoute) {
+
+        public Structure {
+            if ((condensation == null) == (ordinaryRoute == null))
+                throw new IllegalArgumentException("Expected exactly one planning structure");
+        }
+    }
 
     @com.github.bsideup.jabel.Desugar
     private record Entry(WeakReference<ICraftingService> owner, long revision, long contractGeneration, AEKey goal,
@@ -82,7 +90,7 @@ public final class CompiledStructureCache {
             .mapToInt(Entry::weight)
             .sum();
         while (!ENTRIES.isEmpty() && (ENTRIES.size() >= MAX_ENTRIES || totalWeight + weight > MAX_WEIGHT)) {
-            totalWeight -= cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.removeFirst(ENTRIES)
+            totalWeight -= JdkCompat.removeFirst(ENTRIES)
                 .weight();
         }
         ENTRIES.add(
@@ -92,7 +100,7 @@ public final class CompiledStructureCache {
                 contractGeneration,
                 goal,
                 cycles,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(fuzzyItems),
+                JdkCompat.setCopyOf(fuzzyItems),
                 structure,
                 (int) weight));
     }

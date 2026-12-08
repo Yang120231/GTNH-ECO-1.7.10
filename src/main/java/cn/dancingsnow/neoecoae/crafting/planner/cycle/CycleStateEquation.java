@@ -11,6 +11,7 @@ import java.util.Map;
 import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOCancellation;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningBudget;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /**
  * Necessary material balance, independent of firing order: stock + (out - in) x >= target, x >= 0.
@@ -63,7 +64,7 @@ public final class CycleStateEquation {
             imports,
             stock,
             target,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
             firstFeasible,
             cancellation);
     }
@@ -123,12 +124,29 @@ public final class CycleStateEquation {
             }
             columns.add(column);
         }
+        return solveSparse(columns, boundary, stock, target, JdkCompat.mapOf(), firstFeasible, cancellation, memory);
+    }
+
+    /** Use the same sparse integer solver for compiled input/output totals beyond a native stack. */
+    static Result solve(PlannerAmount[][] consumed, PlannerAmount[][] produced, boolean[] boundary,
+        PlannerAmount[] stock, PlannerAmount[] target, boolean firstFeasible, ECOCancellation cancellation,
+        CycleMemoryBudget memory) throws InterruptedException {
+        List<Map<Integer, BigInteger>> columns = new ArrayList<>(consumed.length);
+        for (int p = 0; p < consumed.length; p++) {
+            cancellation.checkpoint();
+            Map<Integer, BigInteger> column = new LinkedHashMap<>();
+            for (int k = 0; k < stock.length; k++) {
+                PlannerAmount delta = consumed[p][k].subtract(produced[p][k]);
+                if (!delta.isZero()) column.put(k, delta.toBigInteger());
+            }
+            columns.add(column);
+        }
         return solveSparse(
             columns,
             boundary,
             stock,
             target,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            java.util.Collections.emptyMap(),
             firstFeasible,
             cancellation,
             memory);

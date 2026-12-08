@@ -26,7 +26,9 @@ import cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEItemKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 public final class AcyclicCraftingSolver {
 
@@ -35,7 +37,7 @@ public final class AcyclicCraftingSolver {
         Map<AEKey, Integer> cyclicRouteChoices) {
 
         public Outcome(PlanningStatus status, SolveState state, ECOPlanTrace trace) {
-            this(status, state, trace, cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+            this(status, state, trace, JdkCompat.mapOf());
         }
 
         public Outcome {
@@ -47,25 +49,12 @@ public final class AcyclicCraftingSolver {
 
     public Outcome solve(CompiledNetwork network, AcyclicRoutePlan route, KeyCounter inventory, long amount,
         ECOCancellation cancellation) throws InterruptedException {
-        return solve(
-            network,
-            route,
-            inventory,
-            amount,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cancellation);
+        return solve(network, route, inventory, amount, JdkCompat.mapOf(), cancellation);
     }
 
     public Outcome solve(CompiledNetwork network, AcyclicRoutePlan route, KeyCounter inventory, long amount,
         Map<AEKey, Integer> initialChoices, ECOCancellation cancellation) throws InterruptedException {
-        return solve(
-            network,
-            route,
-            inventory,
-            amount,
-            initialChoices,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-            cancellation);
+        return solve(network, route, inventory, amount, initialChoices, JdkCompat.setOf(), cancellation);
     }
 
     /**
@@ -99,7 +88,7 @@ public final class AcyclicCraftingSolver {
         return solveGoals(
             network,
             inventory,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(network.goal(), PlannerAmount.of(amount)),
+            JdkCompat.mapOf(network.goal(), PlannerAmount.of(amount)),
             true,
             initialChoices,
             deferredPatterns,
@@ -124,12 +113,93 @@ public final class AcyclicCraftingSolver {
             cancellation);
     }
 
+    public static AcyclicRoutePlan ordinaryRoute(CompiledNetwork network, ECOCancellation cancellation)
+        throws InterruptedException {
+        if (!network.emittable()
+            .isEmpty() || network.multiplePaths()
+            || network.fastProducersOf(network.goal())
+                .isEmpty())
+            return null;
+        for (var entry : network.producers()
+            .entrySet()) {
+            cancellation.checkpoint();
+            if (entry.getValue()
+                .isEmpty()) continue;
+            if (entry.getValue()
+                .size() != 1) return null;
+            var pattern = JdkCompat.first(entry.getValue());
+            for (CompiledInput input : pattern.inputs()) {
+                // rv3 may expose several concrete substitutes for a single condensed slot. Do not
+                // certify such a route as fixed, even when the chosen primary happens to be exact.
+                if (input.source() == null) return null;
+                GenericStack[] choices = input.source()
+                    .getPossibleInputs();
+                if (choices == null || choices.length != 1
+                    || choices[0] == null
+                    || !input.key()
+                        .equals(choices[0].what()))
+                    return null;
+            }
+            if (pattern.outputs()
+                .size() != 1 || !JointRouteOptimizer.ordinaryConsumables(pattern)
+                || !entry.getKey()
+                    .equals(
+                        JdkCompat.first(pattern.outputs())
+                            .what()))
+                return null;
+        }
+        var order = selectedRoute(
+            network,
+            JdkCompat.mapOf(),
+            JdkCompat.setOf(),
+            JdkCompat.setOf(),
+            JdkCompat.setOf(network.goal()),
+            cancellation);
+        return order == null || order.size() != network.keys()
+            .size() ? null : new AcyclicRoutePlan(JdkCompat.listCopyOf(order));
+    }
+
+    Outcome solveOrdinary(CompiledNetwork network, AcyclicRoutePlan prepared, PlannerInventorySnapshot stock,
+        long amount, ECOCancellation cancellation) throws InterruptedException {
+        return solveGoals(
+            network,
+            stock,
+            JdkCompat.mapOf(network.goal(), PlannerAmount.of(amount)),
+            true,
+            JdkCompat.mapOf(),
+            JdkCompat.setOf(),
+            false,
+            cancellation,
+            prepared);
+    }
+
+    Outcome solveExactDemands(CompiledNetwork network, PlannerInventorySnapshot stock,
+        Map<AEKey, PlannerAmount> demands, Map<AEKey, Integer> choices, Set<IPatternDetails> deferred, boolean ignore,
+        ECOCancellation cancellation) throws InterruptedException {
+        return solveGoals(network, stock, demands, false, choices, deferred, ignore, cancellation);
+    }
+
     private Outcome solveGoals(CompiledNetwork network, PlannerInventorySnapshot inventory,
         Map<AEKey, PlannerAmount> goals, boolean additionalGoal, Map<AEKey, Integer> initialChoices,
         Set<IPatternDetails> deferredPatterns, boolean ignorePatternSubstitutions, ECOCancellation cancellation)
         throws InterruptedException {
-        long amount = goals.getOrDefault(network.goal(), PlannerAmount.ZERO)
-            .longValueExact();
+        return solveGoals(
+            network,
+            inventory,
+            goals,
+            additionalGoal,
+            initialChoices,
+            deferredPatterns,
+            ignorePatternSubstitutions,
+            cancellation,
+            null);
+    }
+
+    private Outcome solveGoals(CompiledNetwork network, PlannerInventorySnapshot inventory,
+        Map<AEKey, PlannerAmount> goals, boolean additionalGoal, Map<AEKey, Integer> initialChoices,
+        Set<IPatternDetails> deferredPatterns, boolean ignorePatternSubstitutions, ECOCancellation cancellation,
+        AcyclicRoutePlan prepared) throws InterruptedException {
+        PlannerAmount amount = goals.getOrDefault(network.goal(), PlannerAmount.ZERO);
         ECOPlanTrace trace = new ECOPlanTrace();
         if (goals.values()
             .stream()
@@ -161,13 +231,8 @@ public final class AcyclicCraftingSolver {
                     return cyclicRouteOutcome(network, inventory, choices, trace);
                 }
             }
-            List<AEKey> currentRoute = selectedRoute(
-                network,
-                choices,
-                deferredPatterns,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-                goals.keySet(),
-                cancellation);
+            List<AEKey> currentRoute = prepared != null && attempt == 0 ? prepared.keys()
+                : selectedRoute(network, choices, deferredPatterns, JdkCompat.setOf(), goals.keySet(), cancellation);
             state = currentRoute == null
                 ? solveStockBackedRoute(
                     network,
@@ -184,11 +249,33 @@ public final class AcyclicCraftingSolver {
                     goals,
                     additionalGoal,
                     deferredPatterns,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
+                    JdkCompat.setOf(),
                     ignorePatternSubstitutions,
                     cancellation);
             if (state == null) {
                 return cyclicRouteOutcome(network, inventory, choices, trace);
+            }
+            if (attempt == 0 && currentRoute != null
+                && deferredPatterns.isEmpty()
+                && !ignorePatternSubstitutions
+                && network.multiplePaths()
+                && !state.missing.isEmpty()
+                && candidates.advanceAfterFailure(network, state, new HashMap<>(choices))) {
+                workspace.tryOrderedProducers = true;
+                try {
+                    state = expandDemands(
+                        network,
+                        new AcyclicRoutePlan(currentRoute),
+                        workspace,
+                        goals,
+                        additionalGoal,
+                        deferredPatterns,
+                        JdkCompat.setOf(),
+                        false,
+                        cancellation);
+                } finally {
+                    workspace.tryOrderedProducers = false;
+                }
             }
             if (state.missing.isEmpty() && state.unsupported.isEmpty()) {
                 // Joint credit proves quantities, not startup. An actual supplier-to-consumer
@@ -204,7 +291,7 @@ public final class AcyclicCraftingSolver {
                 trace.addDiagnostic(new PlannerDiagnostic(PlannerDiagnostic.Code.FAST_DAG, "Acyclic aggregated solve"));
                 return new Outcome(PlanningStatus.SUCCESS, state, trace);
             }
-            if (!candidates.advanceAfterFailure(network, state, choices)) {
+            if (state.orderedProducerShortage || !candidates.advanceAfterFailure(network, state, choices)) {
                 // A later unsupported alternative must not erase a completely calculated material list.
                 if (!state.unsupported.isEmpty() && missingRoute != null) state = missingRoute;
                 addTrace(network, state, amount, trace);
@@ -332,7 +419,7 @@ public final class AcyclicCraftingSolver {
         Set<IPatternDetails> deferredPatterns, Set<AEKey> stockLeaves, Set<AEKey> goals, ECOCancellation cancellation)
         throws InterruptedException {
         Set<AEKey> allowed = network.keys();
-        if (!allowed.contains(network.goal())) return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf();
+        if (!allowed.contains(network.goal())) return JdkCompat.listOf();
 
         Map<AEKey, Set<AEKey>> outgoing = new LinkedHashMap<>();
         Map<AEKey, Integer> indegree = new LinkedHashMap<>();
@@ -346,7 +433,7 @@ public final class AcyclicCraftingSolver {
 
         while (!discover.isEmpty()) {
             cancellation.checkpoint();
-            AEKey key = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.removeFirst(discover);
+            AEKey key = JdkCompat.removeFirst(discover);
             if (stockLeaves.contains(key)) continue;
             CompiledPattern selected = selectedPattern(network, key, choices);
             if (selected == null || deferredPatterns.contains(selected.details())) continue;
@@ -369,10 +456,9 @@ public final class AcyclicCraftingSolver {
         List<AEKey> ordered = new ArrayList<>(reachable.size());
         while (!ready.isEmpty()) {
             cancellation.checkpoint();
-            AEKey key = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.removeFirst(ready);
+            AEKey key = JdkCompat.removeFirst(ready);
             ordered.add(key);
-            for (AEKey dependency : outgoing
-                .getOrDefault(key, cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf())) {
+            for (AEKey dependency : outgoing.getOrDefault(key, JdkCompat.setOf())) {
                 int remaining = indegree.merge(dependency, -1, Integer::sum);
                 if (remaining == 0) ready.addLast(dependency);
             }
@@ -417,7 +503,7 @@ public final class AcyclicCraftingSolver {
 
         goals.keySet()
             .forEach(pending::add);
-        SolveWorkspace.RetryCheckpoint saved = workspace.checkpoint;
+        SolveWorkspace.RetryCheckpoint saved = workspace.tryOrderedProducers ? null : workspace.checkpoint;
         boolean restored = false;
         if (saved != null) {
             // This is an induction over the actual processing order, not a comparison of merged amounts.
@@ -441,6 +527,7 @@ public final class AcyclicCraftingSolver {
             }
         }
         SolveState state;
+        Set<AEKey> orderedShortages = new LinkedHashSet<>();
         Set<AEKey> unsettled;
         if (restored) {
             state = saved.state.copy();
@@ -470,7 +557,8 @@ public final class AcyclicCraftingSolver {
             cancellation,
             ignorePatternSubstitutions);
         if (restored) specialResolver.restoreReservations(saved.reusableStock);
-        List<AEKey> prefix = checkpointBefore != null && stockLeaves.isEmpty()
+        List<AEKey> prefix = !workspace.tryOrderedProducers && checkpointBefore != null
+            && stockLeaves.isEmpty()
             && retryPossible
             && route.keys()
                 .size() > SolveWorkspace.MIN_CHECKPOINT_EXPANSIONS ? new ArrayList<>() : null;
@@ -532,7 +620,7 @@ public final class AcyclicCraftingSolver {
                 for (CompiledPattern candidate : network.producersOf(
                     demandProducer.getOutputs()
                         .isEmpty() ? key
-                            : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.first(demandProducer.getOutputs())
+                            : JdkCompat.first(demandProducer.getOutputs())
                                 .what())) {
                     if (candidate.details() != demandProducer) continue;
                     for (CompiledInput input : candidate.inputs()) {
@@ -582,6 +670,16 @@ public final class AcyclicCraftingSolver {
             int choice = workspace.candidateChoice()
                 .getOrDefault(key, 0);
             if (choice >= fast.size()) choice = fast.size() - 1;
+            if (workspace.tryOrderedProducers && choice == 0
+                && fast.size() > 1
+                && specialResolver.resolveOrdered(key, requested)) {
+                if (!state.provenance.pendingAmount(key)
+                    .isZero()) {
+                    orderedShortages.add(key);
+                    unsettled.add(key);
+                }
+                continue;
+            }
             CompiledPattern pattern = fast.get(choice);
             state.selected.put(key, pattern);
             if (deferredPatterns.contains(pattern.details())) {
@@ -604,12 +702,7 @@ public final class AcyclicCraftingSolver {
             Map<AEKey, PlannerAmount> produced = expansion == null ? SolveWorkspace.outputAmounts(pattern, times)
                 : expansion.outputs();
 
-            for (var output : produced.entrySet()) {
-                PlannerAmount available = output.getValue();
-                if (output.getKey()
-                    .equals(key)) available = available.subtract(requested);
-                if (available.signum() > 0) state.creditCrafted(output.getKey(), pattern.details(), available);
-            }
+            creditPatternOutputs(state, pattern, key, requested, produced);
             specialResolver.resolve(pattern, times);
             for (int slot = 0; slot < pattern.inputs()
                 .size(); slot++) {
@@ -654,9 +747,19 @@ public final class AcyclicCraftingSolver {
             if (credited.signum() > 0) state.consumeCrafted(key, credited);
             requested = requested.subtract(credited);
             if (requested.isZero()) continue;
-            if (stockLeaves.contains(key) || !network.producersOf(key)
+            if (orderedShortages.contains(key)) {
+                state.orderedProducerShortage = true;
+                addCounter(state.missing, key, requested);
+            } else if (stockLeaves.contains(key) || !network.producersOf(key)
                 .isEmpty()) state.unsupported.add(key);
             else addCounter(state.missing, key, requested);
+        }
+        if (!state.orderedProducers.isEmpty()) {
+            Set<AEKey> orderedKeys = new LinkedHashSet<>(state.demand.keySet());
+            orderedKeys.removeAll(route.keys());
+            state.bytes = state.bytes.add(
+                PlannerAmount.of(orderedKeys.size())
+                    .multiply(8L));
         }
         return state;
     }
@@ -694,12 +797,22 @@ public final class AcyclicCraftingSolver {
         return consumed;
     }
 
+    static void creditPatternOutputs(SolveState state, CompiledPattern pattern, AEKey key, PlannerAmount requested,
+        Map<AEKey, PlannerAmount> produced) {
+        for (var output : produced.entrySet()) {
+            PlannerAmount available = output.getValue();
+            if (output.getKey()
+                .equals(key)) available = available.subtract(requested);
+            if (available.signum() > 0) state.creditCrafted(output.getKey(), pattern.details(), available);
+        }
+    }
+
     private static void addCounter(PlannerCounter counter, AEKey key, PlannerAmount amount) {
         counter.add(key, amount);
     }
 
-    private static void addTrace(CompiledNetwork network, SolveState state, long goalAmount, ECOPlanTrace trace) {
-        PlannerAmount goal = PlannerAmount.of(goalAmount);
+    private static void addTrace(CompiledNetwork network, SolveState state, PlannerAmount goal, ECOPlanTrace trace) {
+        long goalAmount = goal.longValueSaturated();
         trace.addNode(
             new PlanTraceNode(
                 PlanTraceNode.Kind.GOAL,
@@ -718,57 +831,33 @@ public final class AcyclicCraftingSolver {
                     state.missing.get(network.goal())
                         .toBigInteger(),
                     PlannerAmount.ZERO.toBigInteger()));
-        for (var demand : state.demand.entrySet()) {
-            PlannerAmount used = state.used.get(demand.getKey());
-            PlannerAmount missing = state.missing.get(demand.getKey());
-            PlannerAmount requested = demand.getValue();
-            PlannerAmount toCraft = demand.getValue()
-                .subtract(used)
-                .subtract(missing)
-                .max(PlannerAmount.ZERO);
-            trace.addNode(
-                new PlanTraceNode(
-                    PlanTraceNode.Kind.MATERIAL,
-                    demand.getKey(),
-                    null,
-                    traceLong(requested),
-                    traceLong(used),
-                    traceLong(toCraft),
-                    traceLong(missing),
-                    0,
-                    PlanTraceNode.Selection.NOT_APPLICABLE,
-                    null).withExact(
-                        requested.toBigInteger(),
-                        used.toBigInteger(),
-                        toCraft.toBigInteger(),
-                        missing.toBigInteger(),
-                        java.math.BigInteger.ZERO));
-        }
+        addMaterialTrace(state.demand, state.usedAmounts(), state.missingAmounts(), trace);
         for (var selected : state.selected.entrySet()) {
-            CompiledPattern pattern = selected.getValue();
-            PlannerAmount times = state.patternTimes.getOrDefault(pattern.details(), PlannerAmount.ZERO);
-            trace.addNode(
-                new PlanTraceNode(
-                    PlanTraceNode.Kind.PATTERN,
-                    selected.getKey(),
-                    pattern.details(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    traceLong(times),
-                    PlanTraceNode.Selection.SELECTED,
-                    null).withExact(
-                        java.math.BigInteger.ZERO,
-                        java.math.BigInteger.ZERO,
-                        java.math.BigInteger.ZERO,
-                        java.math.BigInteger.ZERO,
-                        times.toBigInteger()));
-            for (CompiledInput input : pattern.inputs()) {
-                PlannerAmount exact = input.amountPerPattern()
-                    .multiply(times);
-                trace
-                    .addEdge(new PlanTraceEdge(selected.getKey(), input.key(), traceLong(exact), exact.toBigInteger()));
+            for (CompiledPattern pattern : state.selectedProducers(selected.getKey())) {
+                PlannerAmount times = state.patternTimes.getOrDefault(pattern.details(), PlannerAmount.ZERO);
+                trace.addNode(
+                    new PlanTraceNode(
+                        PlanTraceNode.Kind.PATTERN,
+                        selected.getKey(),
+                        pattern.details(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        traceLong(times),
+                        PlanTraceNode.Selection.SELECTED,
+                        null).withExact(
+                            java.math.BigInteger.ZERO,
+                            java.math.BigInteger.ZERO,
+                            java.math.BigInteger.ZERO,
+                            java.math.BigInteger.ZERO,
+                            times.toBigInteger()));
+                for (CompiledInput input : pattern.inputs()) {
+                    PlannerAmount exact = input.amountPerPattern()
+                        .multiply(times);
+                    trace.addEdge(
+                        new PlanTraceEdge(selected.getKey(), input.key(), traceLong(exact), exact.toBigInteger()));
+                }
             }
         }
         for (var entry : network.producers()
@@ -789,6 +878,35 @@ public final class AcyclicCraftingSolver {
                 trace.addDiagnostic(
                     new PlannerDiagnostic(PlannerDiagnostic.Code.UNSUPPORTED_INPUT, pattern.unsupportedReason()));
             }
+        }
+    }
+
+    public static void addMaterialTrace(Map<AEKey, PlannerAmount> demands, Map<AEKey, PlannerAmount> inventory,
+        Map<AEKey, PlannerAmount> deficits, ECOPlanTrace trace) {
+        for (var demand : demands.entrySet()) {
+            PlannerAmount used = inventory.getOrDefault(demand.getKey(), PlannerAmount.ZERO);
+            PlannerAmount missing = deficits.getOrDefault(demand.getKey(), PlannerAmount.ZERO);
+            PlannerAmount requested = demand.getValue();
+            PlannerAmount toCraft = requested.subtract(used)
+                .subtract(missing)
+                .max(PlannerAmount.ZERO);
+            trace.addNode(
+                new PlanTraceNode(
+                    PlanTraceNode.Kind.MATERIAL,
+                    demand.getKey(),
+                    null,
+                    traceLong(requested),
+                    traceLong(used),
+                    traceLong(toCraft),
+                    traceLong(missing),
+                    0,
+                    PlanTraceNode.Selection.NOT_APPLICABLE,
+                    null).withExact(
+                        requested.toBigInteger(),
+                        used.toBigInteger(),
+                        toCraft.toBigInteger(),
+                        missing.toBigInteger(),
+                        java.math.BigInteger.ZERO));
         }
     }
 

@@ -12,6 +12,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.cycle.RepeatLayout;
 import cn.dancingsnow.neoecoae.crafting.planner.identity.PlanIdentity;
 import cn.dancingsnow.neoecoae.crafting.planner.provenance.ExecutionProvenance;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** The only boundary that interprets planner components as an executable contract. */
 public final class ECOExecutionPlanBuilder {
@@ -111,7 +112,7 @@ public final class ECOExecutionPlanBuilder {
                 .map(ECOExecutionPlanBuilder::requireIdentity)
                 .map(taskIdByIdentity::get)
                 .sorted()
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
+                .collect(JdkCompat.toList());
             List<ECOExecutionPlan.ExecutionStep> steps = new ArrayList<>();
             Map<Integer, Long> dynamicFirings = new LinkedHashMap<>();
             ComponentPlanningResult component = componentById.get(schedulePhase.componentId());
@@ -119,7 +120,8 @@ public final class ECOExecutionPlanBuilder {
                 && component.cycleResult() != null) {
                 for (PatternRun run : component.cycleResult()
                     .executionPlan()) {
-                    if (run.count() <= 0) continue;
+                    if (run.plannerCount()
+                        .isZero()) continue;
                     Integer taskId = taskIdByIdentity.get(requireIdentity(run.details()));
                     if (taskId == null || !taskIds.contains(taskId)) {
                         throw new IllegalStateException("Compact cycle trace references a task outside its phase");
@@ -155,13 +157,13 @@ public final class ECOExecutionPlanBuilder {
                         .filter(edge -> edge.consumerPhase() == currentPhaseIndex)
                         .map(ECOExecutionSchedule.PhaseDependency::producerPhase)
                         .sorted()
-                        .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList()),
+                        .collect(JdkCompat.toList()),
                     dynamicFirings,
                     schedulePhase.type() != ECOExecutionSchedule.Type.DAG && component != null
                         && component.cycleResult() != null
                             ? component.cycleResult()
                                 .requiredSeed()
-                            : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf()));
+                            : JdkCompat.mapOf()));
         }
         return new ECOExecutionPlan(signature, mode, tasks, phases, schedule);
     }
@@ -176,7 +178,7 @@ public final class ECOExecutionPlanBuilder {
             result.add(
                 new PlannedInputAllocation(
                     slot,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(
+                    JdkCompat.listOf(
                         new PlannedInputAllocation.Run(
                             possible[0].what(),
                             possible[0].amount() * Math.max(1L, inputs[slot].getMultiplier()),
@@ -222,6 +224,10 @@ public final class ECOExecutionPlanBuilder {
         Map<cn.dancingsnow.neoecoae.platform.ae2.key.AEKey, Long> projectedReservations = new HashMap<>();
         for (ComponentPlanningResult component : components) {
             if (component.type() != ComponentPlanningResult.Type.CYCLIC) continue;
+            if (component.cycleResult() != null && !component.cycleResult()
+                .executionCountsFit()) {
+                throw componentFailure(component, "Cycle firing counts exceed the GTNH execution phase range");
+            }
             switch (component.cycleDisposition()) {
                 case NOT_REQUIRED -> {
                     if (hasPositiveFirings(component) || !component.stockReservations()

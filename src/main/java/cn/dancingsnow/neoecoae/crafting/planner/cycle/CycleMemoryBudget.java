@@ -44,6 +44,10 @@ final class CycleMemoryBudget {
     }
 
     // Include object/array headers and eight-byte references even on compressed-oops JVMs.
+    static long integerBytes(PlannerAmount value) {
+        return value.fitsLong() ? 32L : integerBytes(value.toBigInteger());
+    }
+
     static long integerBytes(BigInteger value) {
         return 64L + 4L * ((value.bitLength() + 31L) / 32L);
     }

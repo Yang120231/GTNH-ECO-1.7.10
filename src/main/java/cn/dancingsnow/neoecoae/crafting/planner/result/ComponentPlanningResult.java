@@ -5,20 +5,20 @@ import java.util.Set;
 
 import org.jetbrains.annotations.Nullable;
 
+import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveResult;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 @com.github.bsideup.jabel.Desugar
-public record ComponentPlanningResult(int componentId, Type type, Status status, Map<AEKey, Long> requiredOutputs,
+public record ComponentPlanningResult(Map<AEKey, PlannerAmount> plannerRequiredOutputs,
+    Map<AEKey, PlannerAmount> plannerStockReservations, int componentId, Type type, Status status,
     /** Structural candidates retained for diagnostics and graph presentation. */
-    Set<IPatternDetails> patterns,
-    /** Physical patterns selected into the final executable plan for this component. */
+    Set<IPatternDetails> patterns, /** Physical patterns selected into the final executable plan for this component. */
     Set<IPatternDetails> executionPatterns, @Nullable CyclePlanningStatus cycleStatus,
-    @Nullable CycleExternalDemandStatus externalDemandStatus, Map<AEKey, Long> externalMissingItems,
-    @Nullable String diagnostic, @Nullable CycleSolveResult cycleResult, CycleExecutionDisposition cycleDisposition,
-    /** Projection of this component's already-committed contribution to the global used-items ledger. */
-    Map<AEKey, Long> stockReservations) {
+    @Nullable CycleExternalDemandStatus externalDemandStatus, Map<AEKey, PlannerAmount> plannerExternalMissingItems,
+    @Nullable String diagnostic, @Nullable CycleSolveResult cycleResult, CycleExecutionDisposition cycleDisposition) {
 
     public enum Type {
         ACYCLIC,
@@ -36,6 +36,52 @@ public record ComponentPlanningResult(int componentId, Type type, Status status,
         SOLVED_NOT_EMITTED
     }
 
+    /** Compatibility constructor for ordinary AE2-sized component metadata. */
+    public ComponentPlanningResult(int componentId, Type type, Status status, Map<AEKey, Long> requiredOutputs,
+        Set<IPatternDetails> patterns, Set<IPatternDetails> executionPatterns,
+        @Nullable CyclePlanningStatus cycleStatus, @Nullable CycleExternalDemandStatus externalDemandStatus,
+        Map<AEKey, Long> externalMissingItems, @Nullable String diagnostic, @Nullable CycleSolveResult cycleResult,
+        CycleExecutionDisposition cycleDisposition, Map<AEKey, Long> stockReservations) {
+        this(
+            exact(requiredOutputs),
+            exact(stockReservations),
+            componentId,
+            type,
+            status,
+            patterns,
+            executionPatterns,
+            cycleStatus,
+            externalDemandStatus,
+            exact(externalMissingItems),
+            diagnostic,
+            cycleResult,
+            cycleDisposition);
+    }
+
+    public Map<AEKey, Long> requiredOutputs() {
+        return bounded(plannerRequiredOutputs);
+    }
+
+    public Map<AEKey, Long> externalMissingItems() {
+        return bounded(plannerExternalMissingItems);
+    }
+
+    public Map<AEKey, Long> stockReservations() {
+        return bounded(plannerStockReservations);
+    }
+
+    private static Map<AEKey, PlannerAmount> exact(Map<AEKey, Long> values) {
+        var result = new java.util.LinkedHashMap<AEKey, PlannerAmount>();
+        values.forEach((key, amount) -> result.put(key, PlannerAmount.of(amount)));
+        return result;
+    }
+
+    private static Map<AEKey, Long> bounded(Map<AEKey, PlannerAmount> values) {
+        var result = new java.util.LinkedHashMap<AEKey, Long>();
+        values.forEach((key, amount) -> result.put(key, amount.longValueSaturated()));
+        return result;
+    }
+
     public ComponentPlanningResult(int componentId, Type type, Status status, Map<AEKey, Long> requiredOutputs,
         @Nullable CyclePlanningStatus cycleStatus, @Nullable String diagnostic) {
         this(
@@ -43,15 +89,15 @@ public record ComponentPlanningResult(int componentId, Type type, Status status,
             type,
             status,
             requiredOutputs,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
+            JdkCompat.setOf(),
+            JdkCompat.setOf(),
             cycleStatus,
             null,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
             diagnostic,
             null,
             type == Type.CYCLIC ? CycleExecutionDisposition.BLOCKED : CycleExecutionDisposition.NOT_REQUIRED,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+            JdkCompat.mapOf());
     }
 
     /** Legacy/test shape where every reported pattern is also considered selected for execution. */
@@ -72,7 +118,7 @@ public record ComponentPlanningResult(int componentId, Type type, Status status,
             diagnostic,
             cycleResult,
             type == Type.CYCLIC ? CycleExecutionDisposition.BLOCKED : CycleExecutionDisposition.NOT_REQUIRED,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+            JdkCompat.mapOf());
     }
 
     public ComponentPlanningResult {

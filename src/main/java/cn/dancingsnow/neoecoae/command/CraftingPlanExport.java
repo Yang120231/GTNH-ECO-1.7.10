@@ -421,23 +421,23 @@ public final class CraftingPlanExport {
                         .append(solved.plannerTotalFirings());
                 }
                 out.append(" required=")
-                    .append(amounts(component.requiredOutputs()));
+                    .append(amounts(component.plannerRequiredOutputs()));
                 if (solved != null) {
                     out.append(" stockTaken=")
-                        .append(amounts(solved.requiredSeed()));
-                    if (!solved.seedShortfall()
+                        .append(amounts(solved.exactRequiredSeed()));
+                    if (!solved.exactSeedShortfall()
                         .isEmpty())
                         out.append(" seedShortfall=")
-                            .append(amounts(solved.seedShortfall()));
-                    if (!solved.externalDemand()
+                            .append(amounts(solved.exactSeedShortfall()));
+                    if (!solved.exactExternalDemand()
                         .isEmpty())
                         out.append(" externalDemand=")
-                            .append(amounts(solved.externalDemand()));
+                            .append(amounts(solved.exactExternalDemand()));
                 }
-                if (!component.externalMissingItems()
+                if (!component.plannerExternalMissingItems()
                     .isEmpty()) {
                     out.append(" externalMissing=")
-                        .append(amounts(component.externalMissingItems()));
+                        .append(amounts(component.plannerExternalMissingItems()));
                 }
                 out.append(" patterns=")
                     .append(idList(component.patterns()));
@@ -606,6 +606,10 @@ public final class CraftingPlanExport {
                     cycles,
                     fuzzy);
                 if (cached != null) {
+                    if (cached.ordinaryRoute() != null) {
+                        out.append("\n## CYCLES\nnone (verified single-route DAG)\n");
+                        return;
+                    }
                     condensation = cached.condensation();
                     source = "cached planner structure";
                 } else {
@@ -757,7 +761,7 @@ public final class CraftingPlanExport {
                 .collect(Collectors.joining(","));
         }
 
-        private String amounts(Map<AEKey, Long> amounts) {
+        private String amounts(Map<AEKey, ?> amounts) {
             if (amounts.isEmpty()) return "{}";
             return amounts.entrySet()
                 .stream()

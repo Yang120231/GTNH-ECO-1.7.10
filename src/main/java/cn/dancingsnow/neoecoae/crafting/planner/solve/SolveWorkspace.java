@@ -13,7 +13,9 @@ import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledInput;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 public final class SolveWorkspace {
 
@@ -22,6 +24,7 @@ public final class SolveWorkspace {
     private final PlannerInventorySnapshot inventory;
     private final Map<AEKey, Integer> candidateChoice;
     private Map<CompiledPattern, Expansion> expansions;
+    boolean tryOrderedProducers;
     private int cachedAmounts;
     // At most one full checkpoint is created, after a real failure, and only for substantial prefixes.
     static final int MIN_CHECKPOINT_EXPANSIONS = 64;
@@ -98,7 +101,7 @@ public final class SolveWorkspace {
             Set<AEKey> unsettled, int routeSize, long materialVisits, long inputExpansions,
             SpecialPatternResolver resolver) {
             this.state = state.copy();
-            this.polled = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listCopyOf(polled);
+            this.polled = JdkCompat.listCopyOf(polled);
             this.expanded = expanded;
             this.selected = selected;
             this.unsettled = new LinkedHashSet<>(unsettled);
@@ -138,8 +141,12 @@ public final class SolveWorkspace {
     }
 
     static Map<AEKey, PlannerAmount> outputAmounts(CompiledPattern pattern, PlannerAmount times) {
+        return outputAmounts(pattern.outputs(), times);
+    }
+
+    static Map<AEKey, PlannerAmount> outputAmounts(List<GenericStack> outputs, PlannerAmount times) {
         Map<AEKey, PlannerAmount> produced = new LinkedHashMap<>();
-        for (var output : pattern.outputs()) {
+        for (var output : outputs) {
             PlannerAmount total = PlannerAmount.of(output.amount())
                 .multiply(times);
             produced.put(

@@ -31,6 +31,16 @@ final class CycleFailureCache {
     private final CycleSolver solver;
     private final Map<Fingerprint, CycleSolveResult> failures = new HashMap<>();
     private final Map<Structure, List<Proof>> proofsByStructure = new HashMap<>();
+    private final Map<Fingerprint, CycleSolveResult> successes = new java.util.LinkedHashMap<Fingerprint, CycleSolveResult>(
+        32,
+        0.75F,
+        true) {
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Fingerprint, CycleSolveResult> eldest) {
+            return size() > 32;
+        }
+    };
     private int reusedFailures;
     private int solverCalls;
 
@@ -53,13 +63,16 @@ final class CycleFailureCache {
         if (previous != null) {
             reusedFailures++;
             return previous.withAdditionalDiagnostics(
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(
+                JdkCompat.listOf(
                     new CycleSolveDiagnostic(
                         CycleSolveDiagnostic.Code.PROVEN_FAILURE_REUSED,
                         "Reused current-stock impossibility proof for identical structure, targets, stock and boundary")));
         }
+        CycleSolveResult success = successes.get(key);
+        if (success != null) return success;
         solverCalls++;
         CycleSolveResult result = solver.solve(request, cancellation);
+        if (result.status() == CycleSolveStatus.SUCCESS) successes.put(key, result);
         // This status is a proof under the CycleSolver contract. UNKNOWN_BUDGET and capability
         // failures never become nogoods, and a cached seed proposal never bypasses recovery.
         if (result.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT) {
@@ -80,7 +93,7 @@ final class CycleFailureCache {
     CycleSolveResult solveVerdict(CycleSolveRequest request, ECOCancellation cancellation) throws InterruptedException {
         cancellation.checkpoint();
         Fingerprint key = Fingerprint.of(request);
-        if (!failures.containsKey(key)) {
+        if (!failures.containsKey(key) && !successes.containsKey(key)) {
             for (Proof proof : proofsByStructure.getOrDefault(key.structure(), JdkCompat.listOf())) {
                 cancellation.checkpoint();
                 if (!proof.dominates(key)) continue;
@@ -100,11 +113,11 @@ final class CycleFailureCache {
     /** Structure part of the fingerprint: everything except amounts. */
     @com.github.bsideup.jabel.Desugar
     private record Structure(Set<AEKey> members, List<CompiledPattern> patterns, Set<CraftingGraphEdge> internalEdges,
-        Set<CraftingGraphEdge> boundaryEdges, CycleSolveLimits limits) {}
+        Set<CraftingGraphEdge> boundaryEdges, Set<AEKey> unbounded, CycleSolveLimits limits) {}
 
     @com.github.bsideup.jabel.Desugar
-    private record Proof(Map<AEKey, PlannerAmount> required, Map<AEKey, Long> stock, Map<AEKey, PlannerAmount> caps,
-        CycleSolveResult result) {
+    private record Proof(Map<AEKey, PlannerAmount> required, Map<AEKey, PlannerAmount> stock,
+        Map<AEKey, PlannerAmount> caps, CycleSolveResult result) {
 
         boolean dominates(Fingerprint request) {
             for (var entry : required.entrySet()) {
@@ -114,7 +127,8 @@ final class CycleFailureCache {
             }
             for (var entry : request.stock()
                 .entrySet()) {
-                if (entry.getValue() > stock.getOrDefault(entry.getKey(), 0L)) return false;
+                if (entry.getValue()
+                    .compareTo(stock.getOrDefault(entry.getKey(), PlannerAmount.ZERO)) > 0) return false;
             }
             // An uncapped boundary key imports without limit; a request may only tighten what the proof allowed.
             for (var entry : caps.entrySet()) {
@@ -129,8 +143,8 @@ final class CycleFailureCache {
     /** Component numbering can change when unrelated routes change; it is not solver state. */
     @com.github.bsideup.jabel.Desugar
     private record Fingerprint(Set<AEKey> members, List<CompiledPattern> patterns, Set<CraftingGraphEdge> internalEdges,
-        Set<CraftingGraphEdge> boundaryEdges, Map<AEKey, PlannerAmount> required, Map<AEKey, Long> stock,
-        CycleSolveLimits limits, Map<AEKey, PlannerAmount> boundaryImportCaps) {
+        Set<CraftingGraphEdge> boundaryEdges, Map<AEKey, PlannerAmount> required, Map<AEKey, PlannerAmount> stock,
+        Set<AEKey> unbounded, CycleSolveLimits limits, Map<AEKey, PlannerAmount> boundaryImportCaps) {
 
         static Fingerprint of(CycleSolveRequest request) {
             return new Fingerprint(
@@ -141,7 +155,7 @@ final class CycleFailureCache {
                     .patterns()
                     .stream()
                     .sorted(Comparator.comparingInt(CompiledPattern::id))
-                    .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList()),
+                    .collect(JdkCompat.toList()),
                 new HashSet<>(
                     request.component()
                         .internalEdges()),
@@ -152,14 +166,15 @@ final class CycleFailureCache {
                             .stream())
                     .collect(Collectors.toSet()),
                 request.plannerRequiredOutputs(),
-                request.availableRelevantStock(),
+                request.plannerRelevantStock(),
+                request.unboundedStock(),
                 request.options()
                     .limits(),
                 request.boundaryImportCaps());
         }
 
         Structure structure() {
-            return new Structure(members, patterns, internalEdges, boundaryEdges, limits);
+            return new Structure(members, patterns, internalEdges, boundaryEdges, unbounded, limits);
         }
     }
 }

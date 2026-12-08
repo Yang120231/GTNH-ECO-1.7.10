@@ -42,8 +42,10 @@ public final class ECOBigOrderAdmission {
         if (result.components()
             .stream()
             .anyMatch(
-                component -> component.status()
-                    == cn.dancingsnow.neoecoae.crafting.planner.result.ComponentPlanningResult.Status.UNRESOLVED
+                component -> component.cycleResult() != null && !component.cycleResult()
+                    .executionCountsFit()
+                    || component.status()
+                        == cn.dancingsnow.neoecoae.crafting.planner.result.ComponentPlanningResult.Status.UNRESOLVED
                     || component.status()
                         == cn.dancingsnow.neoecoae.crafting.planner.result.ComponentPlanningResult.Status.UNSUPPORTED
                     || component.status()

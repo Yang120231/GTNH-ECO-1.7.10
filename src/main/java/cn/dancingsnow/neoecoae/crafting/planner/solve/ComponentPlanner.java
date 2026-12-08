@@ -38,6 +38,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 import cn.dancingsnow.neoecoae.platform.forge.PlanningSettings;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 
@@ -110,6 +111,46 @@ public final class ComponentPlanner {
             cyclePlanningEnabled,
             ignorePatternSubstitutions,
             cancellation);
+    }
+
+    public Outcome planOrdinary(CompiledNetwork network, AcyclicRoutePlan route, PlannerInventorySnapshot snapshot,
+        long amount, ECOCancellation cancellation) throws InterruptedException {
+        return singleAcyclicOutcome(
+            network,
+            amount,
+            acyclicSolver.solveOrdinary(network, route, snapshot, amount, cancellation),
+            JdkCompat.listOf());
+    }
+
+    private static Outcome singleAcyclicOutcome(CompiledNetwork network, long amount,
+        AcyclicCraftingSolver.Outcome solved, List<CycleDiagnostic> cycles) {
+        var physical = JdkCompat.setCopyOf(
+            solved.state()
+                .plannerPatternTimes()
+                .keySet());
+        var component = new ComponentPlanningResult(
+            JdkCompat.mapOf(network.goal(), PlannerAmount.of(Math.max(0L, amount))),
+            JdkCompat.mapOf(),
+            0,
+            ComponentPlanningResult.Type.ACYCLIC,
+            ComponentPlanningResult.Status.PLANNED,
+            physical,
+            physical,
+            null,
+            null,
+            JdkCompat.mapOf(),
+            null,
+            null,
+            CycleExecutionDisposition.NOT_REQUIRED);
+        solved.trace()
+            .addComponent(new ComponentTrace(0, ComponentTrace.Type.ACYCLIC, JdkCompat.listCopyOf(network.keys())));
+        return new Outcome(
+            solved.status(),
+            solved.state(),
+            solved.trace(),
+            cycles,
+            JdkCompat.listOf(component),
+            JdkCompat.listOf(0));
     }
 
     public ActiveRouteSelector.Selection selectRoutes(CondensationGraph condensation, boolean cyclePlanningEnabled,
@@ -211,46 +252,18 @@ public final class ComponentPlanner {
         boolean ignorePatternSubstitutions, ECOCancellation cancellation, CycleFailureCache failures,
         ExternalDemandPlanner externalDemandPlanner, SeedFloors seeds, boolean stopAtFirstFailure)
         throws InterruptedException {
-        cancellation.checkpoint();
-        CondensationGraph activeCondensation;
-        AcyclicCraftingSolver.Outcome attempt;
-        Set<Map<AEKey, Integer>> classifiedRoutes = new ObjectOpenHashSet<>();
-        while (true) {
-            activeCondensation = activeSelection.condensation();
-            List<AEKey> dagOrder = activeCondensation.topologicalOrder()
-                .stream()
-                .filter(AcyclicComponent.class::isInstance)
-                .map(AcyclicComponent.class::cast)
-                .map(AcyclicComponent::key)
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
-            var cycleOwnedPatterns = activeSelection.cyclicComponents()
-                .stream()
-                .flatMap(
-                    cycle -> cycle.patterns()
-                        .stream())
-                .map(CompiledPattern::details)
-                .collect(java.util.stream.Collectors.toSet());
-            attempt = acyclicSolver.solve(
-                network,
-                new AcyclicRoutePlan(dagOrder),
-                snapshot,
-                amount,
-                activeSelection.choices(),
-                cycleOwnedPatterns,
-                ignorePatternSubstitutions,
-                cancellation);
-            if (attempt.cyclicRouteChoices()
-                .isEmpty() || !classifiedRoutes.add(attempt.cyclicRouteChoices())) break;
-            // Numeric fallback may introduce a multi-recipe SCC. Reclassify the exact attempted route
-            // and restart from the untouched inventory; do not hand it back to the native DAG planner.
-            var universe = new cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphBuilder()
-                .build(network, cancellation);
-            activeSelection = activeRouteSelector
-                .selectWithChoices(universe, attempt.cyclicRouteChoices(), cancellation);
-        }
+        AcyclicRouteResult route = solveAcyclicRoute(
+            network,
+            activeSelection,
+            snapshot,
+            amount,
+            ignorePatternSubstitutions,
+            cancellation);
+        activeSelection = route.selection();
+        CondensationGraph activeCondensation = activeSelection.condensation();
         final CondensationGraph resolvedCondensation = activeCondensation;
         final Map<AEKey, Integer> resolvedChoices = activeSelection.choices();
-        AcyclicCraftingSolver.Outcome acyclic = attempt;
+        AcyclicCraftingSolver.Outcome acyclic = route.outcome();
         ECOPlanTrace trace = acyclic.trace();
         for (var deferred : activeSelection.deferredCyclicCandidates()) {
             trace.addNode(
@@ -274,19 +287,22 @@ public final class ComponentPlanner {
                     "Cyclic candidate deferred while trying an alternate producer"));
         }
         // A fallback probe only needs the verdict, and the epilogue never upgrades a failed DAG pass to SUCCESS.
-        if (stopAtFirstFailure && acyclic.status() != PlanningStatus.SUCCESS) {
+        if (stopAtFirstFailure && acyclic.status() != PlanningStatus.SUCCESS
+            && !(acyclic.status() == PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE && acyclic.state()
+                .missingAmounts()
+                .isEmpty() && acyclic.state().unsupported.isEmpty())) {
             return new Outcome(
                 acyclic.status(),
                 acyclic.state(),
                 trace,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf());
+                JdkCompat.listOf(),
+                JdkCompat.listOf(),
+                JdkCompat.listOf());
         }
         List<ComponentPlanningResult> componentResults = new ArrayList<>();
         List<CycleDiagnostic> cycleDiagnostics = new ArrayList<>();
         Map<Integer, Map<AEKey, PlannerAmount>> delegatedCycleDemands = new LinkedHashMap<>();
-        Map<AEKey, PlannerAmount> attributedCycleReservations = new Object2ObjectLinkedOpenHashMap<>();
+        Map<AEKey, PlannerAmount> attributedCycleReservations = new LinkedHashMap<>();
         boolean unresolvedCycle = false;
 
         if (!activeSelection.acyclic()) {
@@ -320,8 +336,8 @@ public final class ComponentPlanner {
             .nodes()
             .keySet();
         // Reserved seeds that committed cycles actually borrowed. Their use is already in the shared ledger, so every
-        // later inventory view must include them, but never the untouched seed of another cycle.
-        Map<AEKey, Long> borrowedSeeds = new LinkedHashMap<>();
+        // later snapshot view must include them, but never the untouched seed of another cycle.
+        Map<AEKey, PlannerAmount> borrowedSeeds = new LinkedHashMap<>();
 
         for (var component : activeCondensation.topologicalOrder()) {
             cancellation.checkpoint();
@@ -333,16 +349,15 @@ public final class ComponentPlanner {
             if (component instanceof AcyclicComponent acyclicComponent) {
                 PlannerAmount exactDemand = acyclic.state()
                     .demandAmountFor(acyclicComponent.key());
-                long demand = exactDemand.fitsLong() ? exactDemand.longValueExact() : 0L;
                 componentResults.add(
                     new ComponentPlanningResult(
+                        exactDemand.signum() > 0 ? JdkCompat.mapOf(acyclicComponent.key(), exactDemand)
+                            : JdkCompat.mapOf(),
+                        JdkCompat.mapOf(),
                         component.componentId(),
                         ComponentPlanningResult.Type.ACYCLIC,
                         exactDemand.signum() > 0 ? ComponentPlanningResult.Status.PLANNED
                             : ComponentPlanningResult.Status.NOT_REQUIRED,
-                        demand > 0
-                            ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(acyclicComponent.key(), demand)
-                            : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
                         acyclicComponent.patterns()
                             .stream()
                             .map(p -> p.details())
@@ -355,385 +370,334 @@ public final class ComponentPlanner {
                                 .equals(network.goal())),
                         null,
                         null,
-                        cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+                        JdkCompat.mapOf(),
                         null,
                         null,
-                        CycleExecutionDisposition.NOT_REQUIRED,
-                        cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf()));
+                        CycleExecutionDisposition.NOT_REQUIRED));
                 continue;
             }
 
             CycleComponent cycle = (CycleComponent) component;
-            {
-                Map<AEKey, PlannerAmount> exactRequiredOutputs = new LinkedHashMap<>();
-                Map<AEKey, Long> requiredOutputs = new LinkedHashMap<>();
-                for (AEKey member : cycle.members()) {
-                    PlannerAmount exactDemand = acyclic.state()
-                        .demandAmountFor(member);
-                    if (exactDemand.signum() > 0) {
-                        exactRequiredOutputs.put(member, exactDemand);
-                        if (exactDemand.fitsLong()) requiredOutputs.put(member, exactDemand.longValueExact());
-                    }
-                }
-                var ownedDetails = cycle.patterns()
-                    .stream()
-                    .map(CompiledPattern::details)
-                    .collect(java.util.stream.Collectors.toSet());
-                for (var selected : acyclic.state().selected.entrySet()) {
-                    if (!ownedDetails.contains(
-                        selected.getValue()
-                            .details()))
-                        continue;
-                    PlannerAmount exactDemand = acyclic.state()
-                        .demandAmountFor(selected.getKey());
-                    if (exactDemand.signum() > 0) {
-                        exactRequiredOutputs.put(selected.getKey(), exactDemand);
-                        if (exactDemand.fitsLong())
-                            requiredOutputs.put(selected.getKey(), exactDemand.longValueExact());
-                    }
-                }
-                delegatedCycleDemands
-                    .getOrDefault(cycle.componentId(), cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf())
-                    .forEach((key, demand) -> {
-                        if (demand.signum() <= 0) return;
-                        exactRequiredOutputs.merge(key, demand, PlannerAmount::add);
-                    });
-                // Direct and delegated requirements may each fit long while their exact sum does not.
-                requiredOutputs.clear();
-                requiredOutputs.putAll(representable(exactRequiredOutputs));
-                // The DAG pass already reserves creative inputs. Structural self-growth recipes must not
-                // turn that fulfilled demand back into work (or add Long.MAX_VALUE as a growth seed).
-                // Explicit requests to craft the final output still require newly produced output.
-                exactRequiredOutputs.entrySet()
-                    .removeIf(entry -> {
-                        AEKey key = entry.getKey();
-                        if (key.equals(network.goal()) || !acyclic.state().stored.isUnbounded(key)
-                            || acyclic.state().used.get(key)
-                                .compareTo(entry.getValue()) < 0)
-                            return false;
-                        requiredOutputs.remove(key);
-                        return true;
-                    });
-                // Strict seed retention: a cycle that has to work for this order must also end with its minimal seed.
-                // The DAG pass never saw the reserved copies. This component may borrow them as working stock (the
-                // solver, its external supply and the transaction see them), and every solver target below asks the
-                // witness to end with the seed again. The seed is not a delivered output: when the order does not need
-                // to borrow it, the transaction reserves none of it and it simply stays in the network.
-                List<SeedFloors.Floor> floors = cyclePlanningEnabled && !exactRequiredOutputs.isEmpty()
-                    ? seeds.within(cycle)
-                    : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf();
-                PlannerInventorySnapshot cycleInventory = floors.isEmpty() && borrowedSeeds.isEmpty() ? snapshot
-                    : withReservedSeeds(snapshot, floors, borrowedSeeds);
-                CyclePlanningStatus cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
-                String diagnostic = null;
-                CycleSolveResult cycleResult = null;
-                CycleExternalDemandStatus externalDemandStatus = null;
-                Map<AEKey, Long> externalMissingItems = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-                CycleExecutionDisposition disposition = exactRequiredOutputs.isEmpty()
-                    ? CycleExecutionDisposition.NOT_REQUIRED
-                    : CycleExecutionDisposition.BLOCKED;
-                Map<AEKey, PlannerAmount> stockReservations = existingComponentReservations(
-                    exactRequiredOutputs,
+
+            Map<AEKey, PlannerAmount> exactRequiredOutputs = cycleRequiredOutputs(
+                network,
+                cycle,
+                acyclic.state(),
+                delegatedCycleDemands.getOrDefault(cycle.componentId(), JdkCompat.mapOf()));
+            Map<AEKey, Long> requiredOutputs = representable(exactRequiredOutputs);
+            // Strict seed retention: a cycle that has to work for this order must also end with its minimal seed.
+            // The DAG pass never saw the reserved copies. This component may borrow them as working stock (the
+            // solver, its external supply and the transaction see them), and every solver target below asks the
+            // witness to end with the seed again. The seed is not a delivered output: when the order does not need
+            // to borrow it, the transaction reserves none of it and it simply stays in the network.
+            List<SeedFloors.Floor> floors = cyclePlanningEnabled && !exactRequiredOutputs.isEmpty()
+                ? seeds.within(cycle)
+                : JdkCompat.listOf();
+            PlannerInventorySnapshot cycleInventory = floors.isEmpty() && borrowedSeeds.isEmpty() ? snapshot
+                : withReservedSeeds(snapshot, floors, borrowedSeeds);
+            CyclePlanningStatus cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
+            String diagnostic = null;
+            CycleSolveResult cycleResult = null;
+            CycleExternalDemandStatus externalDemandStatus = null;
+            Map<AEKey, PlannerAmount> externalMissingItems = JdkCompat.mapOf();
+            CycleExecutionDisposition disposition = exactRequiredOutputs.isEmpty()
+                ? CycleExecutionDisposition.NOT_REQUIRED
+                : CycleExecutionDisposition.BLOCKED;
+            Map<AEKey, PlannerAmount> stockReservations = existingComponentReservations(
+                exactRequiredOutputs,
+                acyclic.state(),
+                attributedCycleReservations);
+
+            if (exactRequiredOutputs.isEmpty()) {
+                cycleStatus = CyclePlanningStatus.NOT_REQUIRED;
+            } else if (!cyclePlanningEnabled) {
+                cycleStatus = CyclePlanningStatus.DISABLED;
+                diagnostic = "Cycle planning is disabled";
+                unresolvedCycle = true;
+                // The structural cycle remains in CycleDiagnostic for the right-hand list. Mirror only the
+                // currently required cycle outputs into AE2's missing pool so a disabled cycle cannot look like
+                // a valid empty plan or be submitted without enabling cycle planning on the bound host.
+                acyclic.state()
+                    .markExactCycleMissing(exactRequiredOutputs);
+                trace.addDiagnostic(new PlannerDiagnostic(PlannerDiagnostic.Code.CYCLE_DISABLED, diagnostic));
+            } else {
+                // The cycle solver is a plug-in: it receives a snapshot and never touches the DAG workspace.
+                Map<AEKey, PlannerAmount> stock = relevantStock(
+                    cycle,
+                    exactRequiredOutputs.keySet(),
+                    cycleInventory,
                     acyclic.state(),
-                    attributedCycleReservations);
-                if (exactRequiredOutputs.isEmpty()) {
-                    cycleStatus = CyclePlanningStatus.NOT_REQUIRED;
-                } else if (!cyclePlanningEnabled) {
-                    cycleStatus = CyclePlanningStatus.DISABLED;
-                    diagnostic = "Cycle planning is disabled";
-                    unresolvedCycle = true;
-                    // The structural cycle remains in CycleDiagnostic for the right-hand list. Mirror only the
-                    // currently required cycle outputs into AE2's missing pool so a disabled cycle cannot look like
-                    // a valid empty plan or be submitted without enabling cycle planning on the bound host.
-                    acyclic.state()
-                        .markCycleMissing(requiredOutputs);
-                    trace.addDiagnostic(new PlannerDiagnostic(PlannerDiagnostic.Code.CYCLE_DISABLED, diagnostic));
-                } else {
-                    // The cycle solver is a plug-in: it receives a snapshot and never touches the DAG workspace.
-                    Map<AEKey, Long> stock = relevantStock(
+                    stockReservations);
+                Map<AEKey, PlannerAmount> solveStock = stock;
+                Map<AEKey, PlannerAmount> solveTargets = withSeedTargets(
+                    additionalOutputTargets(exactRequiredOutputs, stock, network.goal()),
+                    floors);
+                if (!solveTargets.isEmpty()) {
+                    cycleResult = failures.solve(
+                        new CycleSolveRequest(
+                            cycle,
+                            solveTargets,
+                            stock,
+                            cycleInventory.unboundedKeys(),
+                            cycle.outgoingDependencies(),
+                            cycleSolveOptions(cycle),
+                            JdkCompat.mapOf()),
+                        cancellation);
+                    cycleStatus = CyclePlanningStatus.of(cycleResult.status());
+                    diagnostic = cycleResult.summary();
+                    if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) amountUnrepresentable = true;
+                    trace.addDiagnostic(new PlannerDiagnostic(diagnosticCode(cycleStatus), diagnostic));
+                    if (cycleResult.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT) {
+                        trace.addDiagnostic(
+                            new PlannerDiagnostic(
+                                PlannerDiagnostic.Code.CYCLE_PROVEN_INFEASIBLE_AT_CURRENT_STOCK,
+                                "Component " + cycle.componentId()
+                                    + " cannot satisfy "
+                                    + solveTargets
+                                    + " from current stock "
+                                    + stock
+                                    + "; seed shortfall="
+                                    + cycleResult.exactSeedShortfall()));
+                    }
+                }
+                ExternalDemandPlanner.Outcome external = null;
+                boolean externalFailureHandled = false;
+                boolean startupRecoveryAttempted = false;
+                Map<AEKey, PlannerAmount> plannedCycleInputs = JdkCompat.mapOf();
+                if (cycleResult != null && cycleResult.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
+                    && (!cycleResult.exactSeedShortfall()
+                        .isEmpty()
+                        || !cycleResult.exactStartupCandidates()
+                            .isEmpty())) {
+                    startupRecoveryAttempted = true;
+                    StartupRecovery recovery = recoverCycleStartup(
+                        network,
+                        activeCondensation,
+                        activeSelection.choices(),
                         cycle,
-                        exactRequiredOutputs.keySet(),
+                        cycleResult,
+                        exactRequiredOutputs,
+                        floors,
+                        stock,
+                        stockReservations,
                         cycleInventory,
                         acyclic.state(),
-                        stockReservations);
-                    Map<AEKey, Long> solveStock = stock;
-                    Map<AEKey, PlannerAmount> solveTargets = withSeedTargets(
-                        additionalOutputTargets(exactRequiredOutputs, stock, network.goal()),
-                        floors);
-                    if (!solveTargets.isEmpty()) {
-                        cycleResult = failures.solve(
-                            new CycleSolveRequest(
-                                cycle,
-                                representable(solveTargets),
-                                solveTargets,
-                                stock,
-                                cycle.outgoingDependencies(),
-                                cycleSolveOptions(cycle)),
-                            cancellation);
-                        cycleStatus = CyclePlanningStatus.of(cycleResult.status());
-                        diagnostic = cycleResult.summary();
-                        if (cycleResult.status() == CycleSolveStatus.SUCCESS) {} else {}
-                        if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) amountUnrepresentable = true;
-                        trace.addDiagnostic(new PlannerDiagnostic(diagnosticCode(cycleStatus), diagnostic));
-                        if (cycleResult.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT) {
-                            trace.addDiagnostic(
-                                new PlannerDiagnostic(
-                                    PlannerDiagnostic.Code.CYCLE_PROVEN_INFEASIBLE_AT_CURRENT_STOCK,
-                                    "Component " + cycle.componentId()
-                                        + " cannot satisfy "
-                                        + solveTargets
-                                        + " from current stock "
-                                        + stock
-                                        + "; seed shortfall="
-                                        + cycleResult.seedShortfall()));
-                        }
+                        ignorePatternSubstitutions,
+                        failures,
+                        externalDemandPlanner,
+                        cancellation);
+                    cycleResult = recovery.result();
+                    cycleStatus = CyclePlanningStatus.of(cycleResult.status());
+                    external = recovery.external();
+                    if (external != null) {
+                        externalDemandStatus = external.status();
+                        externalMissingItems = external.missingLeaves();
                     }
-                    ExternalDemandPlanner.Outcome external = null;
-                    boolean externalFailureHandled = false;
-                    boolean startupRecoveryAttempted = false;
-                    Map<AEKey, Long> plannedCycleInputs = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-                    if (cycleResult != null && cycleResult.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
-                        && (!cycleResult.seedShortfall()
-                            .isEmpty()
-                            || !cycleResult.startupCandidates()
-                                .isEmpty())) {
-                        startupRecoveryAttempted = true;
-                        CycleSolveResult proposal = cycleResult;
-                        CycleSolveResult recoveryFailure = null;
-                        Map<AEKey, Long> unresolvedSeed = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-                        List<Map<AEKey, Long>> candidates = new ArrayList<>();
-                        if (!proposal.seedShortfall()
-                            .isEmpty()) candidates.add(proposal.seedShortfall());
-                        for (Map<AEKey, Long> candidate : proposal.startupCandidates()) {
-                            if (!candidate.isEmpty() && !candidates.contains(candidate)) candidates.add(candidate);
+                    if (cycleStatus == CyclePlanningStatus.SOLVED) {
+                        solveTargets = recovery.targets();
+                        solveStock = recovery.stock();
+                        plannedCycleInputs = recovery.plannedInputs();
+                        diagnostic = "Verified cycle startup through an available concrete seed route";
+                        trace.addDiagnostic(new PlannerDiagnostic(diagnosticCode(cycleStatus), diagnostic));
+                    } else {
+                        if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) amountUnrepresentable = true;
+                        if (!recovery.missingInputs()
+                            .isEmpty())
+                            acyclic.state()
+                                .markExactMissing(recovery.missingInputs());
+                        diagnostic = cycleResult.summary();
+                        if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) {
+                            trace.addDiagnostic(new PlannerDiagnostic(diagnosticCode(cycleStatus), diagnostic));
                         }
-                        for (Map<AEKey, Long> initialCandidate : candidates) {
-                            Map<AEKey, Long> candidate = initialCandidate;
-                            Set<Map<AEKey, Long>> attemptedSeeds = new LinkedHashSet<>();
-                            while (attemptedSeeds
-                                .add(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(candidate))) {
-                                cancellation.checkpoint();
-                                // Do not run the cycle solver for a hypothetical bucket/tool that no
-                                // inventory or external producer can supply. This also preserves failure caching.
-                                Set<AEKey> seedDelegates = delegatedCycleInputs(
-                                    network,
-                                    activeCondensation,
-                                    activeSelection.choices(),
-                                    cycle,
-                                    candidate.keySet());
-                                Map<AEKey, Long> heldSeed = new LinkedHashMap<>();
-                                for (AEKey key : candidate.keySet()) {
-                                    long present = stock.getOrDefault(key, 0L);
-                                    if (present > 0L) heldSeed.put(key, present);
-                                }
-                                Map<AEKey, Long> seedDemands = candidate;
-                                if (completeMaterialDeficit(proposal) && candidate.equals(proposal.seedShortfall())) {
-                                    // Price the entire witness even when its startup ingredient is missing.
-                                    // Otherwise missing fuel/raw materials disappear behind the first missing tool.
-                                    seedDemands = mergeDemands(candidate, proposal.positiveExternalDemand());
-                                    heldSeed = cycleInitialReservations(exactRequiredOutputs, stock, proposal);
-                                    seedDelegates = delegatedCycleInputs(
-                                        network,
-                                        activeCondensation,
-                                        activeSelection.choices(),
-                                        cycle,
-                                        seedDemands.keySet());
-                                }
-                                var seedAttempt = externalDemandPlanner.solveDemands(
-                                    network,
-                                    cycle,
-                                    seedDemands,
-                                    cycleInventory,
-                                    acyclic.state(),
-                                    reservationRemainder(heldSeed, stockReservations),
-                                    seedDelegates,
-                                    ignorePatternSubstitutions,
-                                    cancellation);
-                                if (!seedAttempt.solved()) {
-                                    if (external == null) {
-                                        external = seedAttempt;
-                                        externalDemandStatus = seedAttempt.status();
-                                        externalMissingItems = seedAttempt.missingLeaves();
-                                    }
-                                    break;
-                                }
-                                // An alternative seed names concrete AE keys. First verify its actual circuit;
-                                // then ask the external DAG to supply this witness's inputs, not the old route's.
-                                Map<AEKey, Long> projectedStock = mergeReservations(stock, candidate);
-                                var candidateTargets = withSeedTargets(
-                                    additionalOutputTargets(exactRequiredOutputs, projectedStock, network.goal()),
-                                    floors);
-                                CycleSolveResult recovered = failures.solve(
-                                    new CycleSolveRequest(
-                                        cycle,
-                                        representable(candidateTargets),
-                                        candidateTargets,
-                                        projectedStock,
-                                        cycle.outgoingDependencies(),
-                                        cycleSolveOptions(cycle)),
-                                    cancellation);
-                                CycleSolveResult reservationSource = recovered.status() == CycleSolveStatus.SUCCESS
-                                    ? recovered
-                                    : proposal;
-                                Map<AEKey, Long> recoveryDemands = mergeDemands(
-                                    reservationSource.positiveExternalDemand(),
-                                    candidate);
-                                Map<AEKey, Long> recoveryReservations = cycleInitialReservations(
-                                    exactRequiredOutputs,
-                                    stock,
-                                    reservationSource);
-                                Map<AEKey, Long> recoveryAdditionalReservations = reservationRemainder(
-                                    recoveryReservations,
-                                    stockReservations);
-                                Set<AEKey> delegatedInputs = delegatedCycleInputs(
-                                    network,
-                                    activeCondensation,
-                                    activeSelection.choices(),
-                                    cycle,
-                                    recoveryDemands.keySet());
-                                var recoveryAttempt = externalDemandPlanner.solveDemands(
-                                    network,
-                                    cycle,
-                                    recoveryDemands,
-                                    cycleInventory,
-                                    acyclic.state(),
-                                    recoveryAdditionalReservations,
-                                    delegatedInputs,
-                                    ignorePatternSubstitutions,
-                                    cancellation);
-                                if (external == null) {
-                                    external = recoveryAttempt;
-                                    externalDemandStatus = recoveryAttempt.status();
-                                    externalMissingItems = recoveryAttempt.missingLeaves();
-                                }
-                                if (!recoveryAttempt.solved()) break;
-                                if (recovered.status() != CycleSolveStatus.SUCCESS) {
-                                    if (recoveryFailure == null
-                                        && (!completeMaterialDeficit(proposal) || completeMaterialDeficit(recovered))) {
-                                        recoveryFailure = recovered;
-                                        unresolvedSeed = candidate;
-                                        external = recoveryAttempt;
-                                        externalDemandStatus = recoveryAttempt.status();
-                                        externalMissingItems = recoveryAttempt.missingLeaves();
-                                    }
-                                    // A startup-sized probe can reveal the complete order's new prefix deficit.
-                                    // Replan from the original inventory with the accumulated concrete supply;
-                                    // no speculative state is committed or used as future free inventory.
-                                    if (recovered.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
-                                        && completeMaterialDeficit(recovered)
-                                        && !recovered.seedShortfall()
-                                            .isEmpty()) {
-                                        candidate = mergeDemands(candidate, recovered.seedShortfall());
-                                        continue;
-                                    }
-                                    break;
-                                }
-                                plannedCycleInputs = candidate;
-                                cycleResult = recovered;
-                                cycleStatus = CyclePlanningStatus.SOLVED;
-                                solveTargets = candidateTargets;
-                                solveStock = projectedStock;
-                                // Every probe was speculative. The common transaction below reserves and
-                                // plans the successful candidate again, once, from the original inventory.
-                                external = null;
-                                diagnostic = "Verified cycle startup through an available concrete seed route";
-                                trace.addDiagnostic(new PlannerDiagnostic(diagnosticCode(cycleStatus), diagnostic));
-                                break;
-                            }
-                            if (cycleStatus == CyclePlanningStatus.SOLVED) break;
-                        }
-                        if (cycleStatus != CyclePlanningStatus.SOLVED && recoveryFailure != null) {
-                            cycleResult = recoveryFailure;
-                            cycleStatus = CyclePlanningStatus.of(recoveryFailure.status());
-                            if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) amountUnrepresentable = true;
-                            if (recoveryFailure.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT) {
-                                acyclic.state()
-                                    .markMissing(mergeDemands(unresolvedSeed, recoveryFailure.seedShortfall()));
-                            }
-                            diagnostic = recoveryFailure.summary();
-                        }
-                        if (cycleStatus != CyclePlanningStatus.SOLVED && external != null) {
+                        if (external != null) {
                             trace.addDiagnostic(
                                 new PlannerDiagnostic(
                                     externalDiagnosticCode(external.status()),
                                     external.diagnostic()));
                         }
                     }
-                    if (cycleResult != null && cycleStatus == CyclePlanningStatus.SOLVED) {
-                        var search = new CycleCandidateSearch(
-                            network,
-                            activeCondensation,
-                            activeSelection.choices(),
-                            cycle,
-                            exactRequiredOutputs,
-                            stock,
-                            solveStock,
-                            stockReservations,
-                            plannedCycleInputs,
-                            cycleInventory,
-                            acyclic.state(),
-                            ignorePatternSubstitutions,
-                            failures,
-                            externalDemandPlanner,
-                            cancellation);
-                        var original = new CycleCandidateSearch.Candidate(cycleResult, solveTargets);
-                        CycleCandidateSearch.Supplied supplied = search.supply(original);
-                        cycleResult = supplied.result();
-                        solveTargets = supplied.targets();
-                        Map<AEKey, Long> initialReservations = supplied.initialReservations();
-                        Map<AEKey, Long> additionalReservations = supplied.additionalReservations();
-                        external = supplied.external();
-                        externalDemandStatus = external.status();
-                        externalMissingItems = external.missingLeaves();
-                        if (!floors.isEmpty()) {
-                            trace
-                                .addDiagnostic(
-                                    external.solved()
-                                        ? new PlannerDiagnostic(
-                                            PlannerDiagnostic.Code.CYCLE_SEED_RETAINED,
-                                            "Cycle seed " + describeFloors(floors)
-                                                + " stays in the network after delivery")
-                                        : new PlannerDiagnostic(
-                                            PlannerDiagnostic.Code.CYCLE_SEED_REQUIRED,
-                                            "Strict seed retention: the order must leave " + describeFloors(floors)
-                                                + "; growing it needs the missing materials"));
-                        }
-                        if (supplied.searched()) {
-                            trace.addDiagnostic(
-                                external.solved()
-                                    ? new PlannerDiagnostic(
-                                        PlannerDiagnostic.Code.CYCLE_SUPPLY_ALTERNATIVE,
-                                        "Boundary supply failed for the first firing vector; verified alternative "
-                                            + "with import caps "
-                                            + supplied.caps())
-                                    : supplied.complete()
-                                        ? new PlannerDiagnostic(
-                                            PlannerDiagnostic.Code.CYCLE_SUPPLY_SEARCH_EXHAUSTED,
-                                            "Every capped alternative was closed by the cycle solver; missing items "
-                                                + "refer to the first firing vector")
-                                        : new PlannerDiagnostic(
-                                            PlannerDiagnostic.Code.CYCLE_SUPPLY_SEARCH_INCOMPLETE,
-                                            "Alternative firing vectors were not exhausted (budget/round limit/unknown "
-                                                + "verifier); missing items refer to the first firing vector and "
-                                                + "are not a proof"));
-                        }
+                }
+                if (cycleResult != null && cycleStatus == CyclePlanningStatus.SOLVED) {
+                    var search = new CycleCandidateSearch(
+                        network,
+                        activeCondensation,
+                        activeSelection.choices(),
+                        cycle,
+                        exactRequiredOutputs,
+                        stock,
+                        solveStock,
+                        stockReservations,
+                        plannedCycleInputs,
+                        cycleInventory,
+                        acyclic.state(),
+                        ignorePatternSubstitutions,
+                        failures,
+                        externalDemandPlanner,
+                        cancellation);
+                    var original = new CycleCandidateSearch.Candidate(cycleResult, solveTargets);
+                    CycleCandidateSearch.Supplied supplied = search.supply(original);
+                    cycleResult = supplied.result();
+                    solveTargets = supplied.targets();
+                    Map<AEKey, PlannerAmount> initialReservations = supplied.initialReservations();
+                    Map<AEKey, PlannerAmount> additionalReservations = supplied.additionalReservations();
+                    external = supplied.external();
+                    externalDemandStatus = external.status();
+                    externalMissingItems = external.missingLeaves();
+                    if (!floors.isEmpty()) {
                         trace.addDiagnostic(
-                            new PlannerDiagnostic(externalDiagnosticCode(external.status()), external.diagnostic()));
-                        if (!external.solved()) {
-                            // Keep the failed cycle explanatory only, but surface its concrete leaf deficits through
-                            // the AE2 plan. Without this propagation a PARTIAL plan contains a large task vector with
-                            // an empty missing-items counter, so confirmation reports a generic "missing materials"
-                            // error and the ECO executor has no actionable schedule.
+                            external.solved()
+                                ? new PlannerDiagnostic(
+                                    PlannerDiagnostic.Code.CYCLE_SEED_RETAINED,
+                                    "Cycle seed " + describeFloors(floors) + " stays in the network after delivery")
+                                : new PlannerDiagnostic(
+                                    PlannerDiagnostic.Code.CYCLE_SEED_REQUIRED,
+                                    "Strict seed retention: the order must leave " + describeFloors(floors)
+                                        + "; growing it needs the missing materials"));
+                    }
+                    if (supplied.searched()) {
+                        trace.addDiagnostic(
+                            external.solved()
+                                ? new PlannerDiagnostic(
+                                    PlannerDiagnostic.Code.CYCLE_SUPPLY_ALTERNATIVE,
+                                    "Boundary supply failed for the first firing vector; verified alternative "
+                                        + "with import caps "
+                                        + supplied.caps())
+                                : supplied.complete()
+                                    ? new PlannerDiagnostic(
+                                        PlannerDiagnostic.Code.CYCLE_SUPPLY_SEARCH_EXHAUSTED,
+                                        "Every capped alternative was closed by the cycle solver; missing items "
+                                            + "refer to the first firing vector")
+                                    : new PlannerDiagnostic(
+                                        PlannerDiagnostic.Code.CYCLE_SUPPLY_SEARCH_INCOMPLETE,
+                                        "Alternative firing vectors were not exhausted (budget/round limit/unknown "
+                                            + "verifier); missing items refer to the first firing vector and "
+                                            + "are not a proof"));
+                    }
+                    trace.addDiagnostic(
+                        new PlannerDiagnostic(externalDiagnosticCode(external.status()), external.diagnostic()));
+                    if (!external.solved()) {
+                        // Keep the failed cycle explanatory only, but surface its concrete leaf deficits through
+                        // the AE2 plan. Without this propagation a PARTIAL plan contains a large task vector with
+                        // an empty missing-items counter, so confirmation reports a generic "missing materials"
+                        // error and the ECO executor has no actionable schedule.
+                        if (!externalMissingItems.isEmpty()) {
+                            acyclic.state()
+                                .markExactMissing(externalMissingItems);
+                        } else if (cycleResult != null && !cycleResult.exactSeedShortfall()
+                            .isEmpty()) {
+                                acyclic.state()
+                                    .markExactMissing(cycleResult.exactSeedShortfall());
+                            } else if (!exactRequiredOutputs.isEmpty()) {
+                                acyclic.state()
+                                    .markExactCycleMissing(exactRequiredOutputs);
+                            }
+                        if (external.status() == CycleExternalDemandStatus.UNSUPPORTED) {
+                            cycleStatus = CyclePlanningStatus.UNSUPPORTED;
+                        } else if (external.status() == CycleExternalDemandStatus.UNREPRESENTABLE) {
+                            cycleStatus = CyclePlanningStatus.UNREPRESENTABLE;
+                            amountUnrepresentable = true;
+                        } else {
+                            cycleStatus = CyclePlanningStatus.INSUFFICIENT_EXTERNAL_INPUT;
+                        }
+                        diagnostic = external.diagnostic();
+                        unresolvedCycle = true;
+                        externalFailureHandled = true;
+                    } else {
+                        // PlannerCounter exposes an immutable view, not an immutable snapshot. Freeze it before
+                        // replaceWith() so the component projection observes the committed delta exactly once.
+                        Map<AEKey, PlannerAmount> usedBefore = new LinkedHashMap<>(
+                            acyclic.state()
+                                .usedAmounts());
+                        boolean hasFirings = hasPositiveFirings(cycleResult);
+                        if (!hasFirings && !stockCoversRequiredOutputs(exactRequiredOutputs, initialReservations)) {
+                            cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
+                            diagnostic = "Zero-firing cycle solve did not reserve its required outputs";
+                            unresolvedCycle = true;
+                        } else if (!acyclic.state()
+                            .applyExactCycleTransaction(
+                                cycle.componentId(),
+                                exactRequiredOutputs,
+                                cycleResult,
+                                initialReservations,
+                                plannedCycleInputs,
+                                additionalReservations,
+                                cycleInventory,
+                                external.directReservations(),
+                                external.states())) {
+                                    cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
+                                    diagnostic = "Cycle/external-DAG transaction validation failed";
+                                    unresolvedCycle = true;
+                                } else {
+                                    recordBorrowedSeeds(floors, snapshot, borrowedSeeds, acyclic.state());
+                                    external.delegatedCycleDemands()
+                                        .forEach((key, demand) -> {
+                                            CycleComponent supplier = cyclicSupplier(
+                                                network,
+                                                resolvedCondensation,
+                                                resolvedChoices,
+                                                key,
+                                                cycle.componentId());
+                                            if (supplier == null) {
+                                                throw new IllegalStateException(
+                                                    "Delegated cycle input lost its supplier: " + key);
+                                            }
+                                            delegatedCycleDemands
+                                                .computeIfAbsent(
+                                                    supplier.componentId(),
+                                                    ignored -> new LinkedHashMap<>())
+                                                .merge(key, demand, PlannerAmount::add);
+                                            var boundary = cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialDemand
+                                                .boundary(cycle.componentId(), key, demand);
+                                            acyclic.state().provenance.register(boundary);
+                                            acyclic.state().provenance.allocate(
+                                                boundary,
+                                                key,
+                                                new cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialSource.CycleOutput(
+                                                    supplier.componentId()),
+                                                demand);
+                                        });
+                                    stockReservations = mergeDemands(
+                                        stockReservations,
+                                        reservationDelta(
+                                            usedBefore,
+                                            acyclic.state()
+                                                .usedAmounts()));
+                                    disposition = hasFirings ? cycleExecutionDisposition(cycle, cycleResult)
+                                        : stockCoversRequiredOutputs(exactRequiredOutputs, stockReservations)
+                                            ? CycleExecutionDisposition.STOCK_SATISFIED
+                                            : CycleExecutionDisposition.BLOCKED;
+                                    if (disposition == CycleExecutionDisposition.BLOCKED) {
+                                        cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
+                                        diagnostic = "Zero-firing cycle solve did not reserve its required outputs";
+                                        unresolvedCycle = true;
+                                    } else {
+                                        trace.addDiagnostic(
+                                            new PlannerDiagnostic(
+                                                PlannerDiagnostic.Code.CYCLE_SOLVED,
+                                                "Cycle and external DAG merged with "
+                                                    + cycleResult.plannerTotalFirings()
+                                                    + " cycle firing(s)"));
+                                    }
+                                }
+                    }
+                }
+                if (cycleResult != null && cycleStatus != CyclePlanningStatus.SOLVED
+                    && cycleStatus != CyclePlanningStatus.NOT_REQUIRED) {
+                    unresolvedCycle = true;
+                    if (external != null && !external.solved()) {
+                        if (!externalFailureHandled) {
+                            // An unproducible startup seed is still a concrete material deficit. The graph
+                            // already exposes seedShortfall; keep AE2's missing pool consistent with it.
                             if (!externalMissingItems.isEmpty()) {
                                 acyclic.state()
-                                    .markMissing(externalMissingItems);
-                            } else if (cycleResult != null && !cycleResult.seedShortfall()
+                                    .markExactMissing(externalMissingItems);
+                            } else if (!startupRecoveryAttempted && !cycleResult.exactSeedShortfall()
                                 .isEmpty()) {
                                     acyclic.state()
-                                        .markMissing(cycleResult.seedShortfall());
-                                } else if (!requiredOutputs.isEmpty()) {
+                                        .markExactMissing(cycleResult.exactSeedShortfall());
+                                } else if (!startupRecoveryAttempted && !exactRequiredOutputs.isEmpty()) {
                                     acyclic.state()
-                                        .markCycleMissing(requiredOutputs);
+                                        .markExactCycleMissing(exactRequiredOutputs);
                                 }
                             if (external.status() == CycleExternalDemandStatus.UNSUPPORTED) {
                                 cycleStatus = CyclePlanningStatus.UNSUPPORTED;
@@ -744,186 +708,333 @@ public final class ComponentPlanner {
                                 cycleStatus = CyclePlanningStatus.INSUFFICIENT_EXTERNAL_INPUT;
                             }
                             diagnostic = external.diagnostic();
-                            unresolvedCycle = true;
-                            externalFailureHandled = true;
-                        } else {
-                            // PlannerCounter exposes an immutable view, not an immutable snapshot. Freeze it before
-                            // replaceWith() so the component projection observes the committed delta exactly once.
-                            Map<AEKey, PlannerAmount> usedBefore = new LinkedHashMap<>(
-                                acyclic.state()
-                                    .usedAmounts());
-                            boolean hasFirings = hasPositiveFirings(cycleResult);
-                            if (!hasFirings && !stockCoversRequiredOutputs(
-                                exactRequiredOutputs,
-                                exactReservations(initialReservations))) {
-                                cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
-                                diagnostic = "Zero-firing cycle solve did not reserve its required outputs";
-                                unresolvedCycle = true;
-                            } else if (!acyclic.state()
-                                .applyCycleTransaction(
-                                    cycle.componentId(),
-                                    requiredOutputs,
-                                    cycleResult,
-                                    initialReservations,
-                                    plannedCycleInputs,
-                                    additionalReservations,
-                                    cycleInventory,
-                                    external.directReservations(),
-                                    external.states())) {
-                                        cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
-                                        diagnostic = "Cycle/external-DAG transaction validation failed";
-                                        unresolvedCycle = true;
-                                    } else {
-                                        recordBorrowedSeeds(floors, snapshot, borrowedSeeds, acyclic.state());
-                                        external.delegatedCycleDemands()
-                                            .forEach((key, demand) -> {
-                                                CycleComponent supplier = cyclicSupplier(
-                                                    network,
-                                                    resolvedCondensation,
-                                                    resolvedChoices,
-                                                    key,
-                                                    cycle.componentId());
-                                                if (supplier == null) {
-                                                    throw new IllegalStateException(
-                                                        "Delegated cycle input lost its supplier: " + key);
-                                                }
-                                                delegatedCycleDemands
-                                                    .computeIfAbsent(
-                                                        supplier.componentId(),
-                                                        ignored -> new LinkedHashMap<>())
-                                                    .merge(key, PlannerAmount.of(demand), PlannerAmount::add);
-                                                var boundary = cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialDemand
-                                                    .boundary(cycle.componentId(), key, PlannerAmount.of(demand));
-                                                acyclic.state().provenance.register(boundary);
-                                                acyclic.state().provenance.allocate(
-                                                    boundary,
-                                                    key,
-                                                    new cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialSource.CycleOutput(
-                                                        supplier.componentId()),
-                                                    PlannerAmount.of(demand));
-                                            });
-                                        stockReservations = mergeExactReservations(
-                                            stockReservations,
-                                            reservationDelta(
-                                                usedBefore,
-                                                acyclic.state()
-                                                    .usedAmounts()));
-                                        disposition = hasFirings ? cycleExecutionDisposition(cycle, cycleResult)
-                                            : stockCoversRequiredOutputs(exactRequiredOutputs, stockReservations)
-                                                ? CycleExecutionDisposition.STOCK_SATISFIED
-                                                : CycleExecutionDisposition.BLOCKED;
-                                        if (disposition == CycleExecutionDisposition.BLOCKED) {
-                                            cycleStatus = CyclePlanningStatus.UNKNOWN_BUDGET;
-                                            diagnostic = "Zero-firing cycle solve did not reserve its required outputs";
-                                            unresolvedCycle = true;
-                                        } else {
-                                            trace.addDiagnostic(
-                                                new PlannerDiagnostic(
-                                                    PlannerDiagnostic.Code.CYCLE_SOLVED,
-                                                    "Cycle and external DAG merged with "
-                                                        + cycleResult.plannerTotalFirings()
-                                                        + " cycle firing(s)"));
-                                        }
-                                    }
-                        }
-                    }
-                    if (cycleResult != null && cycleStatus != CyclePlanningStatus.SOLVED
-                        && cycleStatus != CyclePlanningStatus.NOT_REQUIRED) {
-                        unresolvedCycle = true;
-                        if (external != null && !external.solved()) {
-                            if (!externalFailureHandled) {
-                                // An unproducible startup seed is still a concrete material deficit. The graph
-                                // already exposes seedShortfall; keep AE2's missing pool consistent with it.
-                                if (!externalMissingItems.isEmpty()) {
-                                    acyclic.state()
-                                        .markMissing(externalMissingItems);
-                                } else if (!startupRecoveryAttempted && !cycleResult.seedShortfall()
-                                    .isEmpty()) {
-                                        acyclic.state()
-                                            .markMissing(cycleResult.seedShortfall());
-                                    } else if (!startupRecoveryAttempted && !requiredOutputs.isEmpty()) {
-                                        acyclic.state()
-                                            .markCycleMissing(requiredOutputs);
-                                    }
-                                if (external.status() == CycleExternalDemandStatus.UNSUPPORTED) {
-                                    cycleStatus = CyclePlanningStatus.UNSUPPORTED;
-                                } else if (external.status() == CycleExternalDemandStatus.UNREPRESENTABLE) {
-                                    cycleStatus = CyclePlanningStatus.UNREPRESENTABLE;
-                                    amountUnrepresentable = true;
-                                } else {
-                                    cycleStatus = CyclePlanningStatus.INSUFFICIENT_EXTERNAL_INPUT;
-                                }
-                                diagnostic = external.diagnostic();
-                            }
                         }
                     }
                 }
-                List<cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphEdge> externalEdges = cycle
-                    .outgoingDependencies()
-                    .stream()
-                    .flatMap(
-                        dependency -> dependency.relationships()
-                            .stream())
-                    .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
-                trace.addCycle(
-                    new CycleTrace(
-                        cycle.componentId(),
-                        cycle.members(),
-                        cycle.internalEdges(),
-                        externalEdges,
-                        requiredOutputs,
-                        cycleStatus,
-                        cycleResult));
-                trace.addNode(
-                    new PlanTraceNode(
-                        PlanTraceNode.Kind.CYCLE_GROUP,
-                        null,
-                        null,
-                        0,
-                        0,
-                        0,
-                        0,
-                        cycleResult == null ? 0 : traceLong(cycleResult.plannerTotalFirings()),
-                        switch (cycleStatus) {
-                        case NOT_REQUIRED -> PlanTraceNode.Selection.NOT_APPLICABLE;
-                        case SOLVED -> PlanTraceNode.Selection.SELECTED;
-                        default -> PlanTraceNode.Selection.UNSUPPORTED;
-                        },
-                        cycleStatus.name()));
-                if (disposition == CycleExecutionDisposition.STOCK_SATISFIED
-                    || (disposition == CycleExecutionDisposition.NOT_REQUIRED
-                        && cycleStatus == CyclePlanningStatus.NOT_REQUIRED)) {
-                    acyclic.state().provenance.resolveStockSatisfiedCycle(cycle.componentId());
-                }
-                componentResults.add(
-                    new ComponentPlanningResult(
-                        cycle.componentId(),
-                        ComponentPlanningResult.Type.CYCLIC,
-                        componentStatus(exactRequiredOutputs, cycleStatus, disposition),
-                        requiredOutputs,
-                        cycle.patterns()
-                            .stream()
-                            .map(p -> p.details())
-                            .collect(java.util.stream.Collectors.toSet()),
-                        selectedCycleExecutionPatterns(cycleResult),
-                        cycleStatus,
-                        externalDemandStatus,
-                        externalMissingItems,
-                        diagnostic,
-                        cycleResult,
-                        disposition,
-                        projectReservations(stockReservations)));
-                if (disposition != CycleExecutionDisposition.BLOCKED
-                    && disposition != CycleExecutionDisposition.NOT_REQUIRED) {
-                    stockReservations.forEach(
-                        (key, reserved) -> attributedCycleReservations.merge(key, reserved, PlannerAmount::add));
-                }
-                cycleDiagnostics.add(diagnostic(cycle, cycleInventory, cycleResult, trace));
+                if (external != null && !external.solved()) external.addMaterialPreview(acyclic.state(), trace);
             }
+            if (cycleStatus == CyclePlanningStatus.SOLVED && !cycleResult.executionCountsFit()) {
+                // Retain the exact witness/ledger for the report, but never publish a truncated GTNH phase.
+                cycleStatus = CyclePlanningStatus.UNREPRESENTABLE;
+                disposition = CycleExecutionDisposition.BLOCKED;
+                amountUnrepresentable = true;
+                diagnostic = "Verified cycle firing counts exceed the GTNH execution phase range";
+                trace.addDiagnostic(
+                    new PlannerDiagnostic(PlannerDiagnostic.Code.EXECUTION_AMOUNT_UNREPRESENTABLE, diagnostic));
+            }
+            List<cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphEdge> externalEdges = cycle
+                .outgoingDependencies()
+                .stream()
+                .flatMap(
+                    dependency -> dependency.relationships()
+                        .stream())
+                .collect(JdkCompat.toList());
+            trace.addCycle(
+                new CycleTrace(
+                    cycle.componentId(),
+                    cycle.members(),
+                    cycle.internalEdges(),
+                    externalEdges,
+                    requiredOutputs,
+                    cycleStatus,
+                    cycleResult));
+            trace.addNode(
+                new PlanTraceNode(
+                    PlanTraceNode.Kind.CYCLE_GROUP,
+                    null,
+                    null,
+                    0,
+                    0,
+                    0,
+                    0,
+                    cycleResult == null ? 0 : traceLong(cycleResult.plannerTotalFirings()),
+                    switch (cycleStatus) {
+                    case NOT_REQUIRED -> PlanTraceNode.Selection.NOT_APPLICABLE;
+                    case SOLVED -> PlanTraceNode.Selection.SELECTED;
+                    default -> PlanTraceNode.Selection.UNSUPPORTED;
+                    },
+                    cycleStatus.name()));
+            if (disposition == CycleExecutionDisposition.STOCK_SATISFIED
+                || (disposition == CycleExecutionDisposition.NOT_REQUIRED
+                    && cycleStatus == CyclePlanningStatus.NOT_REQUIRED)) {
+                acyclic.state().provenance.resolveStockSatisfiedCycle(cycle.componentId());
+            }
+            componentResults.add(
+                new ComponentPlanningResult(
+                    exactRequiredOutputs,
+                    stockReservations,
+                    cycle.componentId(),
+                    ComponentPlanningResult.Type.CYCLIC,
+                    componentStatus(exactRequiredOutputs, cycleStatus, disposition),
+                    cycle.patterns()
+                        .stream()
+                        .map(p -> p.details())
+                        .collect(java.util.stream.Collectors.toSet()),
+                    selectedCycleExecutionPatterns(cycleResult),
+                    cycleStatus,
+                    externalDemandStatus,
+                    externalMissingItems,
+                    diagnostic,
+                    cycleResult,
+                    disposition));
+            if (disposition != CycleExecutionDisposition.BLOCKED
+                && disposition != CycleExecutionDisposition.NOT_REQUIRED) {
+                stockReservations
+                    .forEach((key, reserved) -> attributedCycleReservations.merge(key, reserved, PlannerAmount::add));
+            }
+            cycleDiagnostics.add(diagnostic(cycle, cycleInventory, cycleResult, trace));
+
             // An unresolved cycle always ends in a non-SUCCESS status; later components cannot change that.
             if (stopAtFirstFailure && unresolvedCycle) break;
         }
 
+        PlanningStatus status = routeStatus(acyclic, amountUnrepresentable, unresolvedCycle, componentResults);
+        validateProvenanceCoverage(network, acyclic.state(), componentResults, trace);
+        return new Outcome(
+            status,
+            acyclic.state(),
+            trace,
+            cycleDiagnostics,
+            componentResults,
+            activeCondensation.executionOrder()
+                .stream()
+                .map(c -> c.componentId())
+                .collect(JdkCompat.toList()));
+    }
+
+    @com.github.bsideup.jabel.Desugar
+    private record StartupRecovery(CycleSolveResult result, Map<AEKey, PlannerAmount> targets,
+        Map<AEKey, PlannerAmount> stock, Map<AEKey, PlannerAmount> plannedInputs,
+        @Nullable ExternalDemandPlanner.Outcome external, Map<AEKey, PlannerAmount> missingInputs) {}
+
+    /** Speculative only: neither a rejected witness nor cancellation may commit external work to the DAG state. */
+    private StartupRecovery recoverCycleStartup(CompiledNetwork network, CondensationGraph condensation,
+        Map<AEKey, Integer> choices, CycleComponent cycle, CycleSolveResult proposal,
+        Map<AEKey, PlannerAmount> requiredOutputs, List<SeedFloors.Floor> floors, Map<AEKey, PlannerAmount> stock,
+        Map<AEKey, PlannerAmount> stockReservations, PlannerInventorySnapshot inventory, SolveState state,
+        boolean ignorePatternSubstitutions, CycleFailureCache failures, ExternalDemandPlanner externalPlanner,
+        ECOCancellation cancellation) throws InterruptedException {
+        ExternalDemandPlanner.Outcome external = null;
+        CycleSolveResult recoveryFailure = null;
+        StartupRecovery seededDeficit = null;
+        Map<AEKey, PlannerAmount> unresolvedSeed = JdkCompat.mapOf();
+        List<Map<AEKey, PlannerAmount>> candidates = new ArrayList<>();
+        if (!proposal.exactSeedShortfall()
+            .isEmpty()) candidates.add(proposal.exactSeedShortfall());
+        for (Map<AEKey, PlannerAmount> candidate : proposal.exactStartupCandidates()) {
+            if (!candidate.isEmpty() && !candidates.contains(candidate)) candidates.add(candidate);
+        }
+        for (Map<AEKey, PlannerAmount> initialCandidate : candidates) {
+            Map<AEKey, PlannerAmount> candidate = initialCandidate;
+            Set<Map<AEKey, PlannerAmount>> attemptedSeeds = new LinkedHashSet<>();
+            while (attemptedSeeds.add(JdkCompat.mapCopyOf(candidate))) {
+                cancellation.checkpoint();
+                // Prove that the concrete seed exists or can be made before probing its hypothetical circuit.
+                Set<AEKey> seedDelegates = delegatedCycleInputs(
+                    network,
+                    condensation,
+                    choices,
+                    cycle,
+                    candidate.keySet());
+                Map<AEKey, PlannerAmount> heldSeed = new LinkedHashMap<>();
+                for (AEKey key : candidate.keySet()) {
+                    PlannerAmount present = stock.getOrDefault(key, PlannerAmount.ZERO);
+                    if (present.signum() > 0) heldSeed.put(key, present);
+                }
+                // First distinguish an unavailable startup seed from a seed that can be made but whose
+                // recurring ingredients cannot cover the order. Both deficits remain visible in the report.
+                var seedAttempt = externalPlanner.solveExactDemands(
+                    network,
+                    cycle,
+                    candidate,
+                    inventory,
+                    state,
+                    reservationRemainder(heldSeed, stockReservations),
+                    seedDelegates,
+                    ignorePatternSubstitutions,
+                    cancellation);
+                if (!seedAttempt.solved()) {
+                    if (external == null || recoveryFailure != null && !candidate.equals(initialCandidate)) {
+                        external = seedAttempt;
+                        if (completeMaterialDeficit(proposal) && candidate.equals(proposal.exactSeedShortfall())) {
+                            // The witness keeps the startup amount separate from the full-order fuel demand.
+                            // Reuse the shared external DAG so seed and fuel do not double-count raw stock.
+                            var demands = mergeDemands(candidate, proposal.positiveExactExternalDemand());
+                            external = externalPlanner.solveExactDemands(
+                                network,
+                                cycle,
+                                demands,
+                                inventory,
+                                state,
+                                reservationRemainder(
+                                    cycleInitialReservations(requiredOutputs, stock, proposal),
+                                    stockReservations),
+                                delegatedCycleInputs(network, condensation, choices, cycle, demands.keySet()),
+                                ignorePatternSubstitutions,
+                                cancellation);
+                        }
+                    }
+                    break;
+                }
+                Map<AEKey, PlannerAmount> projectedStock = mergeDemands(stock, candidate);
+                var targets = withSeedTargets(
+                    additionalOutputTargets(requiredOutputs, projectedStock, network.goal()),
+                    floors);
+                CycleSolveResult recovered = failures.solve(
+                    new CycleSolveRequest(
+                        cycle,
+                        targets,
+                        projectedStock,
+                        inventory.unboundedKeys(),
+                        cycle.outgoingDependencies(),
+                        cycleSolveOptions(cycle),
+                        JdkCompat.mapOf()),
+                    cancellation);
+                CycleSolveResult reservationSource = recovered.status() == CycleSolveStatus.SUCCESS ? recovered
+                    : proposal;
+                Map<AEKey, PlannerAmount> demands = mergeDemands(
+                    reservationSource.positiveExactExternalDemand(),
+                    candidate);
+                Map<AEKey, PlannerAmount> reservations = cycleInitialReservations(
+                    requiredOutputs,
+                    stock,
+                    reservationSource);
+                Set<AEKey> delegated = delegatedCycleInputs(network, condensation, choices, cycle, demands.keySet());
+                var recoveryAttempt = externalPlanner.solveExactDemands(
+                    network,
+                    cycle,
+                    demands,
+                    inventory,
+                    state,
+                    reservationRemainder(reservations, stockReservations),
+                    delegated,
+                    ignorePatternSubstitutions,
+                    cancellation);
+                if (external == null) external = recoveryAttempt;
+                if (recovered.status() == CycleSolveStatus.SUCCESS) {
+                    // Keep the verified startup even when its fuel is missing. Other startup choices may
+                    // still succeed, but the old seed-shortfall proposal must not replace this material report.
+                    var recoveredStartup = new StartupRecovery(
+                        recovered,
+                        targets,
+                        projectedStock,
+                        candidate,
+                        null,
+                        JdkCompat.mapOf());
+                    if (recoveryAttempt.solved()) return recoveredStartup;
+                    if (seededDeficit == null) seededDeficit = recoveredStartup;
+                }
+                if (!recoveryAttempt.solved()) break;
+                if (recoveryFailure == null
+                    && (!completeMaterialDeficit(proposal) || completeMaterialDeficit(recovered))) {
+                    recoveryFailure = recovered;
+                    unresolvedSeed = candidate;
+                    external = recoveryAttempt;
+                }
+                // An order-sized prefix deficit may need a larger seed; retry from the same original inventory.
+                if (recovered.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
+                    && completeMaterialDeficit(recovered)
+                    && !recovered.exactSeedShortfall()
+                        .isEmpty()) {
+                    candidate = mergeDemands(candidate, recovered.exactSeedShortfall());
+                    continue;
+                }
+                break;
+            }
+        }
+        if (seededDeficit != null) return seededDeficit;
+        CycleSolveResult result = recoveryFailure == null ? proposal : recoveryFailure;
+        Map<AEKey, PlannerAmount> missing = recoveryFailure != null
+            && recoveryFailure.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
+            && (external == null || external.solved())
+                ? mergeDemands(unresolvedSeed, recoveryFailure.exactSeedShortfall())
+                : JdkCompat.mapOf();
+        return new StartupRecovery(result, JdkCompat.mapOf(), JdkCompat.mapOf(), JdkCompat.mapOf(), external, missing);
+    }
+
+    @com.github.bsideup.jabel.Desugar
+    private record AcyclicRouteResult(ActiveRouteSelector.Selection selection, AcyclicCraftingSolver.Outcome outcome) {}
+
+    /** Reclassify numeric producer fallbacks from the unchanged snapshot before any cycle can commit. */
+    private AcyclicRouteResult solveAcyclicRoute(CompiledNetwork network, ActiveRouteSelector.Selection activeSelection,
+        PlannerInventorySnapshot snapshot, long amount, boolean ignorePatternSubstitutions,
+        ECOCancellation cancellation) throws InterruptedException {
+        cancellation.checkpoint();
+        CondensationGraph activeCondensation;
+        AcyclicCraftingSolver.Outcome attempt;
+        Set<Map<AEKey, Integer>> classifiedRoutes = new ObjectOpenHashSet<>();
+        while (true) {
+            activeCondensation = activeSelection.condensation();
+            List<AEKey> dagOrder = activeCondensation.topologicalOrder()
+                .stream()
+                .filter(AcyclicComponent.class::isInstance)
+                .map(AcyclicComponent.class::cast)
+                .map(AcyclicComponent::key)
+                .collect(JdkCompat.toList());
+            var cycleOwnedPatterns = activeSelection.cyclicComponents()
+                .stream()
+                .flatMap(
+                    cycle -> cycle.patterns()
+                        .stream())
+                .map(CompiledPattern::details)
+                .collect(java.util.stream.Collectors.toSet());
+
+            attempt = acyclicSolver.solve(
+                network,
+                new AcyclicRoutePlan(dagOrder),
+                snapshot,
+                amount,
+                activeSelection.choices(),
+                cycleOwnedPatterns,
+                ignorePatternSubstitutions,
+                cancellation);
+
+            if (attempt.cyclicRouteChoices()
+                .isEmpty() || !classifiedRoutes.add(attempt.cyclicRouteChoices())) break;
+            // Numeric fallback may introduce a multi-recipe SCC. Reclassify the exact attempted route
+            // and restart from the untouched inventory; do not hand it back to the native DAG planner.
+            var universe = new cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphBuilder()
+                .build(network, cancellation);
+            activeSelection = activeRouteSelector
+                .selectWithChoices(universe, attempt.cyclicRouteChoices(), cancellation);
+        }
+        return new AcyclicRouteResult(activeSelection, attempt);
+    }
+
+    /** Merge every owner in the exact domain before deriving the solver's bounded compatibility view. */
+    private static Map<AEKey, PlannerAmount> cycleRequiredOutputs(CompiledNetwork network, CycleComponent cycle,
+        SolveState state, Map<AEKey, PlannerAmount> delegatedDemands) {
+        Map<AEKey, PlannerAmount> required = new LinkedHashMap<>();
+        for (AEKey member : cycle.members()) {
+            PlannerAmount demand = state.demandAmountFor(member);
+            if (demand.signum() > 0) required.put(member, demand);
+        }
+        var ownedDetails = cycle.patterns()
+            .stream()
+            .map(CompiledPattern::details)
+            .collect(java.util.stream.Collectors.toSet());
+        for (var selected : state.selected.entrySet()) {
+            if (!ownedDetails.contains(
+                selected.getValue()
+                    .details()))
+                continue;
+            PlannerAmount demand = state.demandAmountFor(selected.getKey());
+            if (demand.signum() > 0) required.put(selected.getKey(), demand);
+        }
+        delegatedDemands
+            .forEach((key, demand) -> { if (demand.signum() > 0) required.merge(key, demand, PlannerAmount::add); });
+        // A creative input already reserved by the DAG is fulfilled. Explicit final outputs must still be crafted.
+        required.entrySet()
+            .removeIf(
+                entry -> !entry.getKey()
+                    .equals(network.goal()) && state.stored.isUnbounded(entry.getKey())
+                    && state.used.get(entry.getKey())
+                        .compareTo(entry.getValue()) >= 0);
+        return required;
+    }
+
+    private static PlanningStatus routeStatus(AcyclicCraftingSolver.Outcome acyclic, boolean amountUnrepresentable,
+        boolean unresolvedCycle, List<ComponentPlanningResult> componentResults) {
         PlanningStatus status = acyclic.status();
         if (amountUnrepresentable || !acyclic.state()
             .executionAmountIssues()
@@ -935,7 +1046,7 @@ public final class ComponentPlanner {
                 .hasPlannedCrafting() || status == PlanningStatus.MISSING_ITEMS ? PlanningStatus.PARTIAL
                     : PlanningStatus.CYCLE_UNRESOLVED;
             if (!acyclic.state()
-                .missingItems()
+                .missingAmounts()
                 .isEmpty() && componentResults.stream()
                     .filter(c -> c.type() == ComponentPlanningResult.Type.CYCLIC)
                     .filter(c -> c.cycleDisposition() == CycleExecutionDisposition.BLOCKED)
@@ -950,17 +1061,7 @@ public final class ComponentPlanner {
                 status = PlanningStatus.MISSING_ITEMS;
             }
         }
-        validateProvenanceCoverage(network, acyclic.state(), componentResults, trace);
-        return new Outcome(
-            status,
-            acyclic.state(),
-            trace,
-            cycleDiagnostics,
-            componentResults,
-            activeCondensation.executionOrder()
-                .stream()
-                .map(c -> c.componentId())
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList()));
+        return status;
     }
 
     private static boolean completeMaterialDeficit(CycleSolveResult result) {
@@ -1066,6 +1167,95 @@ public final class ComponentPlanner {
             externalDemandPlanner,
             seeds,
             false);
+        if (cyclePlanningEnabled && activeSelection.acyclic()
+            && !preferred.state()
+                .missingAmounts()
+                .isEmpty()) {
+            Map<AEKey, Integer> choices = new LinkedHashMap<>(activeSelection.choices());
+            Set<AEKey> shortages = new LinkedHashSet<>();
+            for (CycleComponent cycle : universe.cycles()) {
+                for (var floor : seeds.within(cycle)) {
+                    if (floor.reserved()
+                        .compareTo(floor.minimum()) < 0) continue;
+                    for (AEKey member : floor.members()) {
+                        if (preferred.state().missing.get(member)
+                            .signum() > 0) shortages.add(member);
+                    }
+                }
+                if (java.util.Collections.disjoint(cycle.members(), shortages)) continue;
+                for (AEKey member : cycle.members()) {
+                    var candidates = network.fastProducersOf(member);
+                    for (int index = 0; index < candidates.size(); index++) {
+                        var candidate = candidates.get(index);
+                        if (cycle.internalEdges()
+                            .stream()
+                            .anyMatch(edge -> edge.pattern() == candidate)) {
+                            choices.put(member, index);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!shortages.isEmpty() && !choices.equals(activeSelection.choices())) {
+
+                try {
+                    var selection = activeRouteSelector.selectWithChoices(universe.source(), choices, cancellation);
+                    if (!selection.cyclicComponents()
+                        .isEmpty()) {
+                        var alternative = plan(
+                            network,
+                            selection,
+                            snapshot,
+                            amount,
+                            true,
+                            ignorePatternSubstitutions,
+                            cancellation,
+                            failures,
+                            externalDemandPlanner,
+                            seeds,
+                            false);
+                        Set<AEKey> recovered = new LinkedHashSet<>();
+                        Set<AEKey> stillMissing = new LinkedHashSet<>();
+                        for (AEKey key : shortages) {
+                            if (alternative.state().missing.get(key)
+                                .signum() > 0) stillMissing.add(key);
+                            else if (alternative.components()
+                                .stream()
+                                .anyMatch(
+                                    component -> component.cycleStatus() == CyclePlanningStatus.SOLVED
+                                        && component.plannerRequiredOutputs()
+                                            .containsKey(key)))
+                                recovered.add(key);
+                            else if (alternative.components()
+                                .stream()
+                                .anyMatch(
+                                    component -> component.cycleStatus()
+                                        == CyclePlanningStatus.INSUFFICIENT_EXTERNAL_INPUT
+                                        && component.plannerRequiredOutputs()
+                                            .containsKey(key)
+                                        && !component.externalMissingItems()
+                                            .isEmpty()
+                                        && component.externalMissingItems()
+                                            .keySet()
+                                            .stream()
+                                            .allMatch(
+                                                leaf -> alternative.state().missing.get(leaf)
+                                                    .signum() > 0)))
+                                stillMissing.add(key);
+                        }
+                        boolean adopt = !recovered.isEmpty()
+                            && recovered.size() + stillMissing.size() == shortages.size();
+
+                        if (adopt) {
+                            preferred = alternative;
+                            activeSelection = selection;
+                        }
+                    }
+                } catch (ECOPlanningBudget.Exhausted exhausted) {
+                    // This was a speculative seed route. Keep the completed route and its material report.
+                }
+            }
+        }
         try {
             boolean executable = preferred.status() == PlanningStatus.SUCCESS && validator.accept(preferred);
             if (executable && (!cancellation.improveCompletedPlans() || !network.multiplePaths())) return preferred;
@@ -1084,11 +1274,7 @@ public final class ComponentPlanner {
             if (preferred.status() != PlanningStatus.SUCCESS) {
                 supply = RouteQuantityProof.prepare(network, owned, cancellation);
                 var bound = supply == null ? null
-                    : supply.insufficientOutput(
-                        amount,
-                        cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                        cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-                        cancellation);
+                    : supply.insufficientOutput(amount, JdkCompat.mapOf(), JdkCompat.setOf(), cancellation);
                 if (bound != null) {
                     preferred.trace()
                         .addDiagnostic(
@@ -1282,10 +1468,16 @@ public final class ComponentPlanner {
     }
 
     private static Outcome incompleteSearch(Outcome preferred) {
+        // A fully walked route's shortage is a proven fact about that route; unfinished alternatives only add a
+        // ROUTE_SEARCH_BUDGET_EXHAUSTED diagnostic and must not turn the material report into an unresolved cycle.
         PlanningStatus status = preferred.status() == PlanningStatus.SUCCESS ? PlanningStatus.SUCCESS
             : preferred.status() == PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE || !preferred.state()
                 .executionAmountIssues()
-                .isEmpty() ? PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE : PlanningStatus.CYCLE_UNRESOLVED;
+                .isEmpty()
+                    ? PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE
+                    : preferred.status() == PlanningStatus.MISSING_ITEMS && !preferred.state()
+                        .missingAmounts()
+                        .isEmpty() ? PlanningStatus.MISSING_ITEMS : PlanningStatus.CYCLE_UNRESOLVED;
         return new Outcome(
             status,
             preferred.state(),
@@ -1345,7 +1537,7 @@ public final class ComponentPlanner {
             .isEmpty() ? CycleExecutionDisposition.ORDERED_EXECUTION : CycleExecutionDisposition.DYNAMIC_EXECUTION;
     }
 
-    private static Map<AEKey, Long> relevantStock(CycleComponent cycle, java.util.Set<AEKey> requiredOutputs,
+    private static Map<AEKey, PlannerAmount> relevantStock(CycleComponent cycle, java.util.Set<AEKey> requiredOutputs,
         PlannerInventorySnapshot inventory, SolveState state, Map<AEKey, PlannerAmount> componentReservations) {
         Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
         for (AEKey member : cycle.members()) result.put(member, remaining(inventory, state, member));
@@ -1357,11 +1549,13 @@ public final class ComponentPlanner {
             }
         }
         componentReservations.forEach(
-            (key, reserved) -> { if (!inventory.isUnbounded(key)) result.merge(key, reserved, PlannerAmount::add); });
-        return projectReservations(result);
+            (key, reserved) -> {
+                if (!state.stored.isUnbounded(key)) result.merge(key, reserved, PlannerAmount::add);
+            });
+        return result;
     }
 
-    static Set<AEKey> delegatedCycleInputs(CompiledNetwork network, CondensationGraph condensation,
+    public static Set<AEKey> delegatedCycleInputs(CompiledNetwork network, CondensationGraph condensation,
         Map<AEKey, Integer> choices, CycleComponent consumer, Set<AEKey> inputs) {
         Set<AEKey> delegated = new ObjectOpenHashSet<>();
         inputs.forEach(key -> {
@@ -1373,10 +1567,10 @@ public final class ComponentPlanner {
         return delegated;
     }
 
-    static Map<AEKey, Long> mergeDemands(Map<AEKey, Long> first, Map<AEKey, Long> second) {
-        Map<AEKey, Long> result = new LinkedHashMap<>(first);
-        second.forEach(
-            (key, amount) -> { if (amount != null && amount > 0L) result.merge(key, amount, Math::addExact); });
+    public static Map<AEKey, PlannerAmount> mergeDemands(Map<AEKey, PlannerAmount> first,
+        Map<AEKey, PlannerAmount> second) {
+        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>(first);
+        second.forEach((key, amount) -> result.merge(key, amount, PlannerAmount::add));
         return result;
     }
 
@@ -1414,26 +1608,27 @@ public final class ComponentPlanner {
                                 output -> output.what()
                                     .equals(key))))
             .distinct()
-            .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
-        return byproductOwners.size() == 1 ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.first(byproductOwners)
-            : null;
+            .collect(JdkCompat.toList());
+        return byproductOwners.size() == 1 ? JdkCompat.first(byproductOwners) : null;
     }
 
     private static Set<IPatternDetails> selectedExecutionPatterns(SolveState state, AEKey key,
         Set<AEKey> structuralKeys, boolean includeLocalSpecialProducers) {
-        CompiledPattern selected = state.selected.get(key);
         Set<IPatternDetails> result = new LinkedHashSet<>();
-        if (selected != null && state.patternTimes.getOrDefault(selected.details(), PlannerAmount.ZERO)
-            .signum() > 0) {
-            result.add(selected.details());
+        for (var selected : state.selectedProducers(key)) {
+            if (state.patternTimes.getOrDefault(selected.details(), PlannerAmount.ZERO)
+                .signum() > 0) {
+                result.add(selected.details());
+            }
         }
         if (includeLocalSpecialProducers) {
-            for (var entry : state.selected.entrySet()) {
-                if (structuralKeys.contains(entry.getKey())) continue;
-                CompiledPattern local = entry.getValue();
-                if (state.patternTimes.getOrDefault(local.details(), PlannerAmount.ZERO)
-                    .signum() > 0) {
-                    result.add(local.details());
+            for (var localKey : state.selected.keySet()) {
+                if (structuralKeys.contains(localKey)) continue;
+                for (var local : state.selectedProducers(localKey)) {
+                    if (state.patternTimes.getOrDefault(local.details(), PlannerAmount.ZERO)
+                        .signum() > 0) {
+                        result.add(local.details());
+                    }
                 }
             }
         }
@@ -1441,12 +1636,13 @@ public final class ComponentPlanner {
     }
 
     private static Set<IPatternDetails> selectedCycleExecutionPatterns(@Nullable CycleSolveResult result) {
-        if (result == null || result.status() != CycleSolveStatus.SUCCESS)
-            return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf();
-        return result.patternTimes()
+        if (result == null || result.status() != CycleSolveStatus.SUCCESS) return JdkCompat.setOf();
+        return result.exactPatternTimes()
             .entrySet()
             .stream()
-            .filter(entry -> entry.getValue() != null && entry.getValue() > 0L)
+            .filter(
+                entry -> entry.getValue()
+                    .signum() > 0)
             .map(Map.Entry::getKey)
             .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
     }
@@ -1455,10 +1651,10 @@ public final class ComponentPlanner {
      * Stock the DAG pass has not already spent. The cycle solver must never double-spend an item.
      */
     private static PlannerAmount remaining(PlannerInventorySnapshot inventory, SolveState state, AEKey key) {
-        return inventory.isUnbounded(key) ? PlannerAmount.of(Long.MAX_VALUE)
-            : inventory.amountOf(key)
-                .subtract(state.used.get(key))
-                .max(PlannerAmount.ZERO);
+        if (state.stored.isUnbounded(key)) return PlannerAmount.ZERO;
+        return inventory.amountOf(key)
+            .subtract(state.used.get(key))
+            .max(PlannerAmount.ZERO);
     }
 
     /**
@@ -1466,7 +1662,7 @@ public final class ComponentPlanner {
      * translation, stored copies of the final output satisfy the solver target and produce an empty CPU job.
      */
     private static Map<AEKey, PlannerAmount> additionalOutputTargets(Map<AEKey, PlannerAmount> requiredOutputs,
-        Map<AEKey, Long> relevantStock, AEKey finalGoal) {
+        Map<AEKey, PlannerAmount> relevantStock, AEKey finalGoal) {
         Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
         requiredOutputs.forEach((key, amount) -> {
             // Intermediate demand already includes the stock reserved by the DAG pass. Adding it again
@@ -1476,7 +1672,7 @@ public final class ComponentPlanner {
                 return;
             }
             // AE2 asks the CPU to craft the final output anew, even when copies are already stored.
-            result.put(key, amount.add(Math.max(0L, relevantStock.getOrDefault(key, 0L))));
+            result.put(key, amount.add(relevantStock.getOrDefault(key, PlannerAmount.ZERO)));
         });
         return result;
     }
@@ -1484,34 +1680,29 @@ public final class ComponentPlanner {
     /**
      * Computes the inventory that must be owned before the cycle transaction starts.
      */
-    static Map<AEKey, Long> cycleInitialReservations(Map<AEKey, PlannerAmount> requiredOutputs,
-        Map<AEKey, Long> startingStock, CycleSolveResult result) {
-        Map<AEKey, Long> reservations = new LinkedHashMap<>();
-        result.requiredSeed()
+    public static Map<AEKey, PlannerAmount> cycleInitialReservations(Map<AEKey, PlannerAmount> requiredOutputs,
+        Map<AEKey, PlannerAmount> startingStock, CycleSolveResult result) {
+        Map<AEKey, PlannerAmount> reservations = new LinkedHashMap<>();
+        result.exactRequiredSeed()
             .forEach((key, amount) -> {
-                if (amount != null && amount > 0L) {
-                    long stockBacked = Math.min(amount, Math.max(0L, startingStock.getOrDefault(key, 0L)));
-                    if (stockBacked > 0L) reservations.put(key, stockBacked);
-                }
+                PlannerAmount stockBacked = amount.min(startingStock.getOrDefault(key, PlannerAmount.ZERO));
+                if (stockBacked.signum() > 0) reservations.put(key, stockBacked);
             });
         requiredOutputs.forEach((key, exactDemand) -> {
-            if (!exactDemand.fitsLong() || exactDemand.signum() <= 0) return;
-            long demand = exactDemand.longValueExact();
-            long initial = Math.max(0L, startingStock.getOrDefault(key, 0L));
-            long deliverable = Math.max(
-                0L,
-                result.deliverableOutputs()
-                    .getOrDefault(key, 0L));
+            PlannerAmount initial = startingStock.getOrDefault(key, PlannerAmount.ZERO);
+            PlannerAmount deliverable = result.exactDeliverableOutputs()
+                .getOrDefault(key, PlannerAmount.ZERO);
             // deliverable is the ending balance after the verified witness runs from initial stock. Preserve enough
             // of that starting stock to cover both any net cycle consumption and the balance owed to downstream.
-            long endingSurplus = deliverable > demand ? deliverable - demand : 0L;
-            long stockBacked = initial - Math.min(initial, endingSurplus);
-            if (stockBacked > 0L) reservations.merge(key, stockBacked, Math::max);
+            PlannerAmount endingSurplus = deliverable.subtract(exactDemand)
+                .max(PlannerAmount.ZERO);
+            PlannerAmount stockBacked = initial.subtract(initial.min(endingSurplus));
+            if (stockBacked.signum() > 0) reservations.merge(key, stockBacked, PlannerAmount::max);
         });
         return reservations;
     }
 
-    /** Exact committed deltas; these include cumulative creative inputs and may exceed both long and U126. */
+    /** Exact committed deltas; these include cumulative creative inputs and may exceed both long and U128. */
     private static Map<AEKey, PlannerAmount> reservationDelta(Map<AEKey, PlannerAmount> before,
         Map<AEKey, PlannerAmount> after) {
         Map<AEKey, PlannerAmount> delta = new LinkedHashMap<>();
@@ -1538,45 +1729,20 @@ public final class ComponentPlanner {
         return result;
     }
 
-    static Map<AEKey, Long> reservationRemainder(Map<AEKey, Long> required, Map<AEKey, PlannerAmount> alreadyOwned) {
-        Map<AEKey, Long> result = new LinkedHashMap<>();
+    public static Map<AEKey, PlannerAmount> reservationRemainder(Map<AEKey, PlannerAmount> required,
+        Map<AEKey, PlannerAmount> alreadyOwned) {
+        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
         required.forEach((key, amount) -> {
-            PlannerAmount remainder = PlannerAmount.of(amount)
-                .subtract(alreadyOwned.getOrDefault(key, PlannerAmount.ZERO))
+            PlannerAmount remainder = amount.subtract(alreadyOwned.getOrDefault(key, PlannerAmount.ZERO))
                 .max(PlannerAmount.ZERO);
-            // A remainder cannot exceed its long-valued requirement.
-            if (remainder.signum() > 0) result.put(key, remainder.longValueExact());
+            if (remainder.signum() > 0) result.put(key, remainder);
         });
         return result;
     }
 
-    private static Map<AEKey, PlannerAmount> exactReservations(Map<AEKey, Long> source) {
-        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
-        source.forEach((key, amount) -> result.put(key, PlannerAmount.of(amount)));
-        return result;
-    }
-
-    private static Map<AEKey, PlannerAmount> mergeExactReservations(Map<AEKey, PlannerAmount> first,
-        Map<AEKey, PlannerAmount> second) {
-        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>(first);
-        second.forEach((key, amount) -> result.merge(key, amount, PlannerAmount::add));
-        return result;
-    }
-
     /** Bounded solver/AE2 compatibility view only; never feed it back into the exact reservation ledger. */
-    private static Map<AEKey, Long> projectReservations(Map<AEKey, PlannerAmount> exact) {
-        Map<AEKey, Long> result = new LinkedHashMap<>();
-        exact.forEach((key, amount) -> result.put(key, boundedReservation(amount)));
-        return result;
-    }
-
     private static long boundedReservation(PlannerAmount amount) {
-        return amount.min(PlannerAmount.of(Long.MAX_VALUE))
-            .longValueExact();
-    }
-
-    private static Map<AEKey, Long> mergeReservations(Map<AEKey, Long> first, Map<AEKey, Long> second) {
-        return projectReservations(mergeExactReservations(exactReservations(first), exactReservations(second)));
+        return amount.longValueSaturated();
     }
 
     private static boolean stockCoversRequiredOutputs(Map<AEKey, PlannerAmount> required,
@@ -1601,25 +1767,27 @@ public final class ComponentPlanner {
     }
 
     private static PlannerInventorySnapshot withReservedSeeds(PlannerInventorySnapshot inventory,
-        List<SeedFloors.Floor> floors, Map<AEKey, Long> borrowedSeeds) {
-        Map<AEKey, PlannerAmount> stock = new LinkedHashMap<>(inventory.amounts());
-        borrowedSeeds.forEach((key, amount) -> stock.merge(key, PlannerAmount.of(amount), PlannerAmount::add));
-        for (SeedFloors.Floor floor : floors) stock.merge(floor.key(), floor.reserved(), PlannerAmount::add);
-        return PlannerInventorySnapshot.exact(stock, inventory.unboundedKeys());
+        List<SeedFloors.Floor> floors, Map<AEKey, PlannerAmount> borrowedSeeds) {
+        Map<AEKey, PlannerAmount> result = mergeDemands(inventory.amounts(), borrowedSeeds);
+        for (SeedFloors.Floor floor : floors) {
+            if (floor.reserved()
+                .signum() > 0) result.merge(floor.key(), floor.reserved(), PlannerAmount::add);
+        }
+        return PlannerInventorySnapshot.exact(result, inventory.unboundedKeys());
     }
 
     /** After a committed cycle transaction, remember how much of its reserved seed the ledger now uses. */
     private static void recordBorrowedSeeds(List<SeedFloors.Floor> floors, PlannerInventorySnapshot inventory,
-        Map<AEKey, Long> borrowedSeeds, SolveState state) {
+        Map<AEKey, PlannerAmount> borrowedSeeds, SolveState state) {
         for (SeedFloors.Floor floor : floors) {
             AEKey key = floor.key();
             PlannerAmount visible = inventory.amountOf(key)
-                .add(PlannerAmount.of(borrowedSeeds.getOrDefault(key, 0L)));
+                .add(borrowedSeeds.getOrDefault(key, PlannerAmount.ZERO));
             PlannerAmount borrowed = state.used.get(key)
                 .subtract(visible)
                 .max(PlannerAmount.ZERO)
                 .min(floor.reserved());
-            if (borrowed.signum() > 0) borrowedSeeds.merge(key, borrowed.longValueExact(), Math::addExact);
+            if (borrowed.signum() > 0) borrowedSeeds.merge(key, borrowed, PlannerAmount::add);
         }
     }
 
@@ -1639,7 +1807,7 @@ public final class ComponentPlanner {
         return result != null && result.patternTimes()
             .values()
             .stream()
-            .anyMatch(count -> count != null && count > 0L);
+            .anyMatch(count -> count > 0L);
     }
 
     private static ComponentPlanningResult.Status componentStatus(Map<AEKey, PlannerAmount> requiredOutputs,
@@ -1762,7 +1930,7 @@ public final class ComponentPlanner {
             cycle.patterns()
                 .stream()
                 .map(p -> p.details())
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList()),
+                .collect(JdkCompat.toList()),
             exactNet,
             exactTotal,
             available,

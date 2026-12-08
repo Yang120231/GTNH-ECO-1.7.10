@@ -25,11 +25,10 @@ import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveResult;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveStatus;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolver;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleStateEquation;
-import cn.dancingsnow.neoecoae.crafting.planner.trace.ECOPlanTrace;
-import cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
+import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ReferenceSet;
@@ -41,22 +40,18 @@ import it.unimi.dsi.fastutil.objects.ReferenceSet;
  * A cycle depends on its seed when every producer of every member consumes a member: once its member stock is
  * gone it cannot restart. If such a cycle can also grow (some firing vector nets more member material than it
  * consumes), the order must leave its minimal startup seed in the network so later orders can grow again:
- * </p>
  * <ul>
  * <li>stock at least {@code seed + demand}: the demand is served from stock and the seed stays;</li>
  * <li>otherwise the cycle grows first: it may borrow the seed as working stock but must return it;</li>
  * <li>if growth is impossible (missing fuel, or no complete seed), the order reports the missing material instead
  * of consuming the seed.</li>
  * </ul>
- * <p>
  * The floor is reserved from the stock seen by the DAG pass, joint routes and material proofs. A planned cycle
  * component gets the reserved copies back as borrowable stock and the full minimum as an additional output.
- * </p>
  *
  * <p>
  * The minimum is the startup requirement of the cycle solver's own lap from that member alone, computed once
  * per compiled structure. The member kept is the one the stock can restart most often (the form the player holds).
- * </p>
  */
 final class SeedFloors {
 
@@ -65,17 +60,14 @@ final class SeedFloors {
 
     static final SeedFloors NONE = new SeedFloors(JdkCompat.listOf(), JdkCompat.listOf());
 
-    /** Large enough that one lap never exhausts the probe stock, small enough to stay exact in long arithmetic. */
+    /** Extra stock above the component's exact per-firing requirements for a startup probe. */
     private static final long PROBE_STOCK = 1L << 32;
     private static final long PROBE_WORK = 200_000L;
     private static final long PROBE_NANOS = 500_000_000L;
-    private static final long UNKNOWN = Long.MAX_VALUE;
+    private static final PlannerAmount UNKNOWN = PlannerAmount.ZERO;
     /** The probe ran out of its allowance; not cached, so a later order measures again. */
-    private static final long BUDGET = -1L;
-    /**
-     * Structure-only results: whether a component needs a seed, and each member's minimal startup seed. Weak keys
-     * compare by identity, so one compiled structure keeps its own profiles and drops them with itself.
-     */
+    private static final PlannerAmount BUDGET = PlannerAmount.of(-1L);
+    /** Structure-only results: whether a component needs a seed, and each member's minimal startup seed. */
     private static final ConcurrentMap<CompiledNetwork, ConcurrentMap<Set<AEKey>, Profile>> PROFILES = new MapMaker()
         .weakKeys()
         .makeMap();
@@ -128,16 +120,20 @@ final class SeedFloors {
         return result;
     }
 
+    KeyCounter reduce(KeyCounter inventory) {
+        return reduce(PlannerInventorySnapshot.of(inventory)).toKeyCounter();
+    }
+
     PlannerInventorySnapshot reduce(PlannerInventorySnapshot snapshot) {
         return floors.isEmpty() ? snapshot : snapshot.withoutReserved(reservations());
     }
 
     /** Make an unmeasured seed visible on the published plan instead of silently consuming it. */
-    void report(ECOPlanTrace trace) {
+    void report(cn.dancingsnow.neoecoae.crafting.planner.trace.ECOPlanTrace trace) {
         for (Set<AEKey> members : undetermined) {
             trace.addDiagnostic(
-                new PlannerDiagnostic(
-                    PlannerDiagnostic.Code.CYCLE_SEED_NOT_RETAINED,
+                new cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic(
+                    cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic.Code.CYCLE_SEED_NOT_RETAINED,
                     "Startup seed of self-growing cycle " + members
                         + " could not be determined within the probe"
                         + " allowance; this order may consume it"));
@@ -197,12 +193,12 @@ final class SeedFloors {
             for (AEKey member : component.members()) {
                 // AE2 crafts the requested amount anew, so a cycle never consumes the goal's own stored copies.
                 if (member.equals(network.goal())) continue;
+                if (stock.stored.isUnbounded(member)) continue;
                 PlannerAmount held = stock.stored.get(member);
                 if (held.signum() <= 0) continue;
-                long minimum = profile.minimum(member, component, solver, cancellation);
-                if (minimum == BUDGET) unknown = true;
-                if (minimum <= 0L || minimum == UNKNOWN || minimum == BUDGET) continue;
-                PlannerAmount seed = PlannerAmount.of(minimum);
+                PlannerAmount seed = profile.minimum(member, network, component, solver, cancellation);
+                if (seed.equals(BUDGET)) unknown = true;
+                if (seed.signum() <= 0) continue;
                 Floor candidate = new Floor(member, seed, held.min(seed), JdkCompat.setCopyOf(members));
                 // Keep the form the stock can restart most often: compare held/minimum without division.
                 if (best == null || held.multiply(best.minimum())
@@ -296,7 +292,7 @@ final class SeedFloors {
     private static final class Profile {
 
         private final boolean seeded;
-        private final Map<AEKey, Long> minimums = new ConcurrentHashMap<>();
+        private final Map<AEKey, PlannerAmount> minimums = new ConcurrentHashMap<>();
 
         Profile(boolean seeded) {
             this.seeded = seeded;
@@ -307,30 +303,43 @@ final class SeedFloors {
         }
 
         /** Startup stock of {@code member} that the solver's lap needs to gain one more copy from that member alone. */
-        long minimum(AEKey member, CycleComponent component, CycleSolver solver, ECOCancellation cancellation)
-            throws InterruptedException {
-            Long known = minimums.get(member);
+        PlannerAmount minimum(AEKey member, CompiledNetwork network, CycleComponent component, CycleSolver solver,
+            ECOCancellation cancellation) throws InterruptedException {
+            PlannerAmount known = minimums.get(member);
             if (known != null) return known;
             CycleSolveResult probe;
+            PlannerAmount probeStock = PlannerAmount.of(PROBE_STOCK);
+            for (CompiledPattern pattern : component.patterns()) {
+                for (CompiledInput input : pattern.inputs()) {
+                    if (input.key()
+                        .equals(member)) probeStock = probeStock.add(input.amountPerPattern());
+                }
+            }
             try {
                 probe = solver.solve(
                     new CycleSolveRequest(
                         component,
-                        JdkCompat.mapOf(member, PROBE_STOCK + 1L),
-                        JdkCompat.mapOf(member, PROBE_STOCK),
+                        JdkCompat.mapOf(member, probeStock.add(1L)),
+                        JdkCompat.mapOf(member, probeStock),
+                        JdkCompat.setOf(),
                         component.outgoingDependencies(),
-                        new CycleSolveRequest.PlannerOptions()),
+                        new CycleSolveRequest.PlannerOptions(),
+                        JdkCompat.mapOf()),
                     slice(cancellation));
             } catch (ECOPlanningBudget.Exhausted exhausted) {
                 // Unknown within the probe allowance; retried by a later order instead of cached as "no seed".
                 cancellation.checkpoint();
                 return BUDGET;
             }
-            long minimum = UNKNOWN;
+            if (probe.status() == CycleSolveStatus.UNKNOWN_BUDGET || probe.status() == CycleSolveStatus.CANCELLED) {
+                cancellation.checkpoint();
+                return BUDGET;
+            }
+            PlannerAmount minimum = UNKNOWN;
             if (probe.status() == CycleSolveStatus.SUCCESS) {
-                long taken = probe.requiredSeed()
-                    .getOrDefault(member, 0L);
-                if (taken > 0L && taken < PROBE_STOCK) minimum = taken;
+                PlannerAmount taken = probe.exactRequiredSeed()
+                    .getOrDefault(member, PlannerAmount.ZERO);
+                if (taken.signum() > 0 && taken.compareTo(probeStock) < 0) minimum = taken;
             }
             minimums.put(member, minimum);
             return minimum;

@@ -10,11 +10,13 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 /** Exact planner-side counter. Conversion to AE2's long counter is explicit. */
 final class PlannerCounter implements Iterable<Map.Entry<AEKey, PlannerAmount>> {
 
+    static final PlannerAmount UNBOUNDED_MARKER = PlannerAmount.of(Long.MAX_VALUE);
+
     private final Map<AEKey, PlannerAmount> values = new Object2ObjectLinkedOpenHashMap<>();
     private final java.util.Set<AEKey> unbounded = new java.util.LinkedHashSet<>();
 
     void setUnbounded(AEKey key) {
-        values.put(key, PlannerAmount.of(Long.MAX_VALUE));
+        values.put(key, UNBOUNDED_MARKER);
         unbounded.add(key);
     }
 

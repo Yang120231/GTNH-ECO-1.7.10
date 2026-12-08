@@ -18,22 +18,22 @@ import cn.dancingsnow.neoecoae.crafting.planner.result.PlanningStatus;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** Plans a solved cycle's boundary inputs, delegating selected cyclic suppliers to the component planner. */
-final class ExternalDemandPlanner {
+public final class ExternalDemandPlanner {
 
     @com.github.bsideup.jabel.Desugar
-    record Outcome(CycleExternalDemandStatus status, KeyCounter directReservations, List<SolveState> states,
-        Map<AEKey, Long> missingLeaves, Set<IPatternDetails> selectedPatterns, Map<AEKey, Long> delegatedCycleDemands,
-        String diagnostic) {
+    public record Outcome(CycleExternalDemandStatus status, Map<AEKey, PlannerAmount> directReservations,
+        List<SolveState> states, Map<AEKey, PlannerAmount> missingLeaves, Set<IPatternDetails> selectedPatterns,
+        Map<AEKey, PlannerAmount> delegatedCycleDemands, String diagnostic) {
 
-        boolean solved() {
+        public boolean solved() {
             return status == CycleExternalDemandStatus.SOLVED;
         }
 
         Outcome copy() {
-            KeyCounter reservations = new KeyCounter();
-            for (var entry : directReservations) reservations.add(entry.getKey(), entry.getLongValue());
+            Map<AEKey, PlannerAmount> reservations = new LinkedHashMap<>(directReservations);
             List<SolveState> copiedStates = new ArrayList<>(states.size());
             for (SolveState state : states) copiedStates.add(state.copy());
             return new Outcome(
@@ -44,6 +44,22 @@ final class ExternalDemandPlanner {
                 new LinkedHashSet<>(selectedPatterns),
                 new LinkedHashMap<>(delegatedCycleDemands),
                 diagnostic);
+        }
+
+        public void addMaterialPreview(SolveState base,
+            cn.dancingsnow.neoecoae.crafting.planner.trace.ECOPlanTrace trace) {
+            Map<AEKey, PlannerAmount> demands = new LinkedHashMap<>(directReservations);
+            Map<AEKey, PlannerAmount> inventory = new LinkedHashMap<>(directReservations);
+            for (SolveState state : states) {
+                state.plannerDemands()
+                    .forEach((key, amount) -> demands.merge(key, amount, PlannerAmount::add));
+                state.usedAmounts()
+                    .forEach((key, amount) -> inventory.merge(key, amount, PlannerAmount::add));
+                // Keep the same byte arithmetic as a successful external merge, but no execution/stock effects.
+                base.retainPreviewBytes(state.plannerBytes());
+            }
+            missingLeaves.forEach((key, amount) -> demands.merge(key, amount, PlannerAmount::max));
+            AcyclicCraftingSolver.addMaterialTrace(demands, inventory, missingLeaves, trace);
         }
     }
 
@@ -69,6 +85,22 @@ final class ExternalDemandPlanner {
     /** Pure structure only: a different quantity or stock still requires a fresh numeric solve. */
     private final Map<FilteredRouteKey, FilteredRoute> filteredRoutes = new LinkedHashMap<>(16, 0.75F, true);
     private int filteredRouteWeight;
+    private static final int MAX_FILTERED_NETWORKS = 4;
+
+    @com.github.bsideup.jabel.Desugar
+    private record FilteredNetworkKey(Set<AEKey> members, Set<IPatternDetails> excluded) {}
+
+    /**
+     * Whole-network producer filter per component, independent of the boundary root. Each entry holds a table
+     * as large as the compiled network, so only the few components currently being planned are kept.
+     */
+    private final Map<FilteredNetworkKey, CompiledNetwork> filteredNetworks = new LinkedHashMap<>(8, 0.75F, true) {
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<FilteredNetworkKey, CompiledNetwork> eldest) {
+            return size() > MAX_FILTERED_NETWORKS;
+        }
+    };
     private final Map<CacheKey, Outcome> demandCache = new LinkedHashMap<>(64, 0.75F, true) {
 
         @Override
@@ -77,13 +109,13 @@ final class ExternalDemandPlanner {
         }
     };
 
-    ExternalDemandPlanner(AcyclicCraftingSolver acyclicSolver) {
+    public ExternalDemandPlanner(AcyclicCraftingSolver acyclicSolver) {
         this.acyclicSolver = acyclicSolver;
     }
 
-    Outcome solve(CompiledNetwork network, CycleComponent cycle, CycleSolveResult cycleResult,
-        PlannerInventorySnapshot inventory, SolveState base, Map<AEKey, Long> additionalCycleReservations,
-        Set<AEKey> delegatedCycleInputs, ECOCancellation cancellation) throws InterruptedException {
+    Outcome solve(CompiledNetwork network, CycleComponent cycle, CycleSolveResult cycleResult, KeyCounter inventory,
+        SolveState base, Map<AEKey, Long> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
+        ECOCancellation cancellation) throws InterruptedException {
         return solve(
             network,
             cycle,
@@ -96,25 +128,24 @@ final class ExternalDemandPlanner {
             cancellation);
     }
 
-    Outcome solve(CompiledNetwork network, CycleComponent cycle, CycleSolveResult cycleResult,
-        PlannerInventorySnapshot inventory, SolveState base, Map<AEKey, Long> additionalCycleReservations,
-        Set<AEKey> delegatedCycleInputs, boolean ignorePatternSubstitutions, ECOCancellation cancellation)
-        throws InterruptedException {
-        return solveDemands(
+    Outcome solve(CompiledNetwork network, CycleComponent cycle, CycleSolveResult cycleResult, KeyCounter inventory,
+        SolveState base, Map<AEKey, Long> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
+        boolean ignorePatternSubstitutions, ECOCancellation cancellation) throws InterruptedException {
+        return solveExactDemands(
             network,
             cycle,
-            cycleResult.positiveExternalDemand(),
-            inventory,
+            cycleResult.positiveExactExternalDemand(),
+            PlannerInventorySnapshot.of(inventory, base.stored.unboundedKeys()),
             base,
-            additionalCycleReservations,
+            exact(additionalCycleReservations),
             delegatedCycleInputs,
             ignorePatternSubstitutions,
             cancellation);
     }
 
-    Outcome solveDemands(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands,
-        PlannerInventorySnapshot inventory, SolveState base, Map<AEKey, Long> additionalCycleReservations,
-        Set<AEKey> delegatedCycleInputs, ECOCancellation cancellation) throws InterruptedException {
+    Outcome solveDemands(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands, KeyCounter inventory,
+        SolveState base, Map<AEKey, Long> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
+        ECOCancellation cancellation) throws InterruptedException {
         return solveDemands(
             network,
             cycle,
@@ -127,8 +158,23 @@ final class ExternalDemandPlanner {
             cancellation);
     }
 
-    Outcome solveDemands(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands,
-        PlannerInventorySnapshot inventory, SolveState base, Map<AEKey, Long> additionalCycleReservations,
+    Outcome solveDemands(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands, KeyCounter inventory,
+        SolveState base, Map<AEKey, Long> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
+        boolean ignorePatternSubstitutions, ECOCancellation cancellation) throws InterruptedException {
+        return solveExactDemands(
+            network,
+            cycle,
+            exact(demands),
+            PlannerInventorySnapshot.of(inventory, base.stored.unboundedKeys()),
+            base,
+            exact(additionalCycleReservations),
+            delegatedCycleInputs,
+            ignorePatternSubstitutions,
+            cancellation);
+    }
+
+    public Outcome solveExactDemands(CompiledNetwork network, CycleComponent cycle, Map<AEKey, PlannerAmount> demands,
+        PlannerInventorySnapshot inventory, SolveState base, Map<AEKey, PlannerAmount> additionalCycleReservations,
         Set<AEKey> delegatedCycleInputs, boolean ignorePatternSubstitutions, ECOCancellation cancellation)
         throws InterruptedException {
         cancellation.checkpoint();
@@ -137,33 +183,38 @@ final class ExternalDemandPlanner {
         if (cachedNetwork != network) {
             demandCache.clear();
             filteredRoutes.clear();
+            filteredNetworks.clear();
             filteredRouteWeight = 0;
             cachedNetwork = network;
         }
-        PlannerInventorySnapshot available = inventory.withoutReserved(base.usedAmounts());
+        // The remaining stock is a pure function of (snapshot, base.used, unbounded keys). Key on the immutable
+        // snapshot's identity plus the usually small ledger instead of copying and hashing the whole network's
+        // inventory on every startup candidate; the full stock view is only materialized on a cache miss.
+        Set<AEKey> unbounded = JdkCompat.setCopyOf(base.stored.unboundedKeys());
+        Map<AEKey, PlannerAmount> consumed = JdkCompat.mapCopyOf(base.used.asMap());
         CacheKey cacheKey = new CacheKey(
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(cycle.members()),
-            cycle.patterns()
-                .stream()
-                .map(pattern -> pattern.details())
-                .collect(java.util.stream.Collectors.toSet()),
+            JdkCompat.setCopyOf(cycle.members()),
+            forbiddenPatterns(cycle),
             demands.entrySet()
                 .stream()
                 .map(entry -> new BoundaryDemand(entry.getKey(), entry.getValue()))
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList()),
-            available.amounts(),
-            available.unboundedKeys(),
-            copyLongMap(additionalCycleReservations),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(delegatedCycleInputs),
+                .collect(JdkCompat.toList()),
+            new InventoryKey(inventory),
+            consumed,
+            unbounded,
+            JdkCompat.mapCopyOf(additionalCycleReservations),
+            JdkCompat.setCopyOf(delegatedCycleInputs),
             ignorePatternSubstitutions);
         Outcome cached = demandCache.get(cacheKey);
         if (cached != null) return cached.copy();
 
+        RemainingStock available = new RemainingStock(inventory, consumed, unbounded);
         Outcome result = solveDemandsUncached(
             network,
             cycle,
             demands,
             available,
+            base,
             additionalCycleReservations,
             delegatedCycleInputs,
             ignorePatternSubstitutions,
@@ -178,51 +229,48 @@ final class ExternalDemandPlanner {
         return status != CycleExternalDemandStatus.UNSUPPORTED;
     }
 
-    private Outcome solveDemandsUncached(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands,
-        PlannerInventorySnapshot stock, Map<AEKey, Long> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
+    private Outcome solveDemandsUncached(CompiledNetwork network, CycleComponent cycle,
+        Map<AEKey, PlannerAmount> demands, RemainingStock available, SolveState base,
+        Map<AEKey, PlannerAmount> additionalCycleReservations, Set<AEKey> delegatedCycleInputs,
         boolean ignorePatternSubstitutions, ECOCancellation cancellation) throws InterruptedException {
-        PlannerCounter available = new PlannerCounter();
-        stock.initialize(available);
         for (var reservation : additionalCycleReservations.entrySet()) {
-            PlannerAmount amount = PlannerAmount.of(reservation.getValue());
-            PlannerAmount held = available.available(reservation.getKey(), amount);
-            if (amount.signum() < 0 || held.compareTo(amount) < 0) {
+            PlannerAmount amount = reservation.getValue();
+            if (!available.isUnbounded(reservation.getKey()) && available.get(reservation.getKey())
+                .compareTo(amount) < 0) {
                 return failure(
                     CycleExternalDemandStatus.MISSING,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(
-                        reservation.getKey(),
-                        amount.subtract(held)
-                            .max(PlannerAmount.ZERO)
-                            .longValueExact()),
+                    JdkCompat.mapOf(reservation.getKey(), amount.subtract(available.get(reservation.getKey()))),
                     "Cycle-owned stock is unavailable before external-demand planning");
             }
             if (amount.signum() > 0) available.remove(reservation.getKey(), amount);
         }
 
-        KeyCounter direct = new KeyCounter();
+        Map<AEKey, PlannerAmount> direct = new LinkedHashMap<>();
         List<SolveState> states = new ArrayList<>();
         Set<IPatternDetails> selected = new LinkedHashSet<>();
-        Map<AEKey, Long> delegated = new LinkedHashMap<>();
-        Map<AEKey, Long> deficits = new LinkedHashMap<>();
+        Map<AEKey, PlannerAmount> delegated = new LinkedHashMap<>();
+        Map<AEKey, PlannerAmount> deficits = new LinkedHashMap<>();
         for (var demand : demands.entrySet()) {
             cancellation.checkpoint();
             // A cyclic supplier owns both the requested output and the stock that can bootstrap its feedback
             // loop. Delegate the complete demand before consuming inventory here; otherwise the downstream
             // component reserves the seed as an ordinary boundary input and the supplier later observes no
             // remaining stock with which to start the cycle.
-            if (delegatedCycleInputs.contains(demand.getKey()) && !available.isUnbounded(demand.getKey())) {
-                if (demand.getValue() > 0L) {
-                    delegated.merge(demand.getKey(), demand.getValue(), Math::addExact);
+            if (delegatedCycleInputs.contains(demand.getKey()) && !base.stored.isUnbounded(demand.getKey())) {
+                if (demand.getValue()
+                    .signum() > 0) {
+                    delegated.merge(demand.getKey(), demand.getValue(), PlannerAmount::add);
                 }
                 continue;
             }
-            PlannerAmount fromStock = available.available(demand.getKey(), PlannerAmount.of(demand.getValue()));
+            PlannerAmount fromStock = available.available(demand.getKey(), demand.getValue());
             if (fromStock.signum() > 0) {
-                available.remove(demand.getKey(), fromStock);
-                direct.add(demand.getKey(), fromStock.longValueExact());
+                if (!base.stored.isUnbounded(demand.getKey())) available.remove(demand.getKey(), fromStock);
+                direct.merge(demand.getKey(), fromStock, PlannerAmount::add);
             }
-            long deficit = demand.getValue() - fromStock.longValueExact();
-            if (deficit > 0) deficits.put(demand.getKey(), deficit);
+            PlannerAmount deficit = demand.getValue()
+                .subtract(fromStock);
+            if (deficit.signum() > 0) deficits.put(demand.getKey(), deficit);
         }
         if (!deficits.isEmpty()) {
             // All roots are in the same solve: full outputs and finite raw stock are credited exactly once.
@@ -230,50 +278,146 @@ final class ExternalDemandPlanner {
                 network,
                 cycle,
                 deficits,
-                PlannerInventorySnapshot.exact(available.asMap(), available.unboundedKeys()),
+                available.snapshot(),
                 ignorePatternSubstitutions,
                 cancellation);
-            if (!one.solved()) return one;
-            SolveState state = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.first(one.states());
+            if (!one.solved()) {
+                // Keep the stock already credited to these boundary roots. A failed cycle is explanatory,
+                // but dropping these reservations makes its report look as though all inventory was ignored.
+                return new Outcome(
+                    one.status(),
+                    direct,
+                    one.states(),
+                    one.missingLeaves(),
+                    one.selectedPatterns(),
+                    delegated,
+                    one.diagnostic());
+            }
+            SolveState state = JdkCompat.first(one.states());
             states.add(state);
             selected.addAll(one.selectedPatterns());
+            for (var used : state.used) {
+                // Unlimited inputs are charged in the exact ledger; no finite stock window can bound their total.
+                if (base.stored.isUnbounded(used.getKey())) continue;
+                if (available.get(used.getKey())
+                    .compareTo(used.getValue()) < 0) {
+                    return failure(
+                        CycleExternalDemandStatus.MISSING,
+                        JdkCompat.mapOf(
+                            used.getKey(),
+                            used.getValue()
+                                .subtract(available.get(used.getKey()))),
+                        "External demands compete for the same remaining inventory");
+                }
+                available.remove(used.getKey(), used.getValue());
+            }
         }
         return new Outcome(
             CycleExternalDemandStatus.SOLVED,
             direct,
             states,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
             selected,
             delegated,
             delegated.isEmpty() ? "External demand solved through inventory and acyclic routes"
                 : "External demand solved through inventory, acyclic routes, and delegated cycle components");
     }
 
-    private static Map<AEKey, Long> copyLongMap(Map<AEKey, Long> source) {
-        if (source.isEmpty()) return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-        return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(source);
+    private static Map<AEKey, PlannerAmount> exact(Map<AEKey, Long> source) {
+        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
+        source.forEach((key, amount) -> result.put(key, PlannerAmount.of(amount)));
+        return result;
     }
 
     @com.github.bsideup.jabel.Desugar
-    private record BoundaryDemand(AEKey key, long amount) {}
+    private record BoundaryDemand(AEKey key, PlannerAmount amount) {}
+
+    /**
+     * Snapshots are immutable and shared by every probe of one component: hash once, compare by identity first,
+     * and fall back to content so an equal stock rebuilt for another route attempt still hits.
+     */
+    @com.github.bsideup.jabel.Desugar
+    private record InventoryKey(PlannerInventorySnapshot snapshot) {
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof InventoryKey key && snapshot.sameContent(key.snapshot);
+        }
+
+        @Override
+        public int hashCode() {
+            return snapshot.contentHash();
+        }
+    }
 
     /** Component numbering/dependency metadata is irrelevant to the filtered external DAG; root order is not. */
     @com.github.bsideup.jabel.Desugar
     private record CacheKey(Set<AEKey> members, Set<IPatternDetails> forbiddenPatterns, List<BoundaryDemand> demands,
-        Map<AEKey, PlannerAmount> available, Set<AEKey> unbounded, Map<AEKey, Long> additionalReservations,
-        Set<AEKey> delegatedInputs, boolean ignorePatternSubstitutions) {}
+        InventoryKey inventory, Map<AEKey, PlannerAmount> consumed, Set<AEKey> unbounded,
+        Map<AEKey, PlannerAmount> additionalReservations, Set<AEKey> delegatedInputs,
+        boolean ignorePatternSubstitutions) {}
 
-    private Outcome solveDeficits(CompiledNetwork network, CycleComponent cycle, Map<AEKey, Long> demands,
-        PlannerInventorySnapshot inventory, boolean ignorePatternSubstitutions, ECOCancellation cancellation)
-        throws InterruptedException {
-        Set<IPatternDetails> forbiddenPatterns = cycle.patterns()
+    private static Set<IPatternDetails> forbiddenPatterns(CycleComponent cycle) {
+        return cycle.patterns()
             .stream()
             .map(pattern -> pattern.details())
-            .collect(java.util.stream.Collectors.toSet());
+            .collect(
+                java.util.stream.Collectors
+                    .collectingAndThen(java.util.stream.Collectors.toSet(), java.util.Collections::unmodifiableSet));
+    }
+
+    /**
+     * Stock still free for this boundary: the shared snapshot minus a local debit ledger. Reads and debits touch
+     * only the requested keys, so a probe no longer pays for copying the complete network inventory up front.
+     */
+    private static final class RemainingStock {
+
+        private final PlannerInventorySnapshot inventory;
+        private final Map<AEKey, PlannerAmount> debit;
+        private final Set<AEKey> unbounded;
+
+        RemainingStock(PlannerInventorySnapshot inventory, Map<AEKey, PlannerAmount> consumed, Set<AEKey> unbounded) {
+            this.inventory = inventory;
+            this.debit = new java.util.HashMap<>(consumed);
+            this.unbounded = unbounded;
+        }
+
+        boolean isUnbounded(AEKey key) {
+            return unbounded.contains(key);
+        }
+
+        PlannerAmount get(AEKey key) {
+            if (unbounded.contains(key)) return PlannerCounter.UNBOUNDED_MARKER;
+            PlannerAmount used = debit.get(key);
+            PlannerAmount amount = inventory.amountOf(key);
+            return (used == null ? amount : amount.subtract(used)).max(PlannerAmount.ZERO);
+        }
+
+        PlannerAmount available(AEKey key, PlannerAmount requested) {
+            return isUnbounded(key) ? requested : requested.min(get(key));
+        }
+
+        void remove(AEKey key, PlannerAmount amount) {
+            if (amount.signum() < 0) throw new IllegalArgumentException("negative removal");
+            if (isUnbounded(key)) return;
+            if (get(key).compareTo(amount) < 0) throw new IllegalArgumentException("counter underflow");
+            debit.merge(key, amount, PlannerAmount::add);
+        }
+
+        /** Exact stock view for the acyclic solver; built once per uncached solve. */
+        PlannerInventorySnapshot snapshot() {
+            return inventory.remainingAfter(debit, unbounded);
+        }
+    }
+
+    private Outcome solveDeficits(CompiledNetwork network, CycleComponent cycle, Map<AEKey, PlannerAmount> demands,
+        PlannerInventorySnapshot inventory, boolean ignorePatternSubstitutions, ECOCancellation cancellation)
+        throws InterruptedException {
+        Set<IPatternDetails> forbiddenPatterns = forbiddenPatterns(cycle);
         List<AEKey> forbiddenMembers = cycle.members();
         FilteredRoute route = filteredRoute(
             network,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(forbiddenMembers),
+            JdkCompat.setCopyOf(forbiddenMembers),
             forbiddenPatterns,
             demands.keySet()
                 .iterator()
@@ -288,7 +432,7 @@ final class ExternalDemandPlanner {
                     .stream())
             .map(pattern -> pattern.details())
             .collect(java.util.stream.Collectors.toSet());
-        var solved = acyclicSolver.solveDemands(
+        var solved = acyclicSolver.solveExactDemands(
             filtered,
             inventory,
             demands,
@@ -304,61 +448,51 @@ final class ExternalDemandPlanner {
                 .isEmpty() && solved.state().unsupported.isEmpty()) {
             return new Outcome(
                 CycleExternalDemandStatus.SOLVED,
-                new KeyCounter(),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(solved.state()),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+                JdkCompat.mapOf(),
+                JdkCompat.listOf(solved.state()),
+                JdkCompat.mapOf(),
                 solved.state().selected.values()
                     .stream()
                     .map(p -> p.details())
                     .collect(java.util.stream.Collectors.toSet()),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+                JdkCompat.mapOf(),
                 deferredCyclePatterns.isEmpty() ? "External DAG solved"
                     : "External DAG solved with cyclic suppliers deferred to component planning");
         }
-        if (solved.status() == PlanningStatus.MISSING_ITEMS) {
-            Map<AEKey, Long> missing = positive(
+        if (solved.status() == PlanningStatus.MISSING_ITEMS
+            || solved.status() == PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE && !solved.state()
+                .missingAmounts()
+                .isEmpty()) {
+            Map<AEKey, PlannerAmount> missing = new LinkedHashMap<>(
                 solved.state()
-                    .missingItems());
+                    .missingAmounts());
             if (missing.keySet()
                 .stream()
                 .anyMatch(forbiddenMembers::contains)) {
-                return failure(
+                return new Outcome(
                     CycleExternalDemandStatus.FORBIDDEN_ROUTE,
+                    JdkCompat.mapOf(),
+                    JdkCompat.listOf(solved.state()),
                     missing,
+                    JdkCompat.setOf(),
+                    JdkCompat.mapOf(),
                     "All usable external routes re-enter the current cycle component");
             }
             return new Outcome(
                 CycleExternalDemandStatus.MISSING,
-                new KeyCounter(),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(solved.state()),
+                JdkCompat.mapOf(),
+                JdkCompat.listOf(solved.state()),
                 missing,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+                JdkCompat.setOf(),
+                JdkCompat.mapOf(),
                 "External DAG leaf material is missing");
         }
         if (solved.status() == PlanningStatus.AMOUNT_OVERFLOW) {
-            return failure(
-                CycleExternalDemandStatus.OVERFLOW,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                "External DAG arithmetic overflow");
-        }
-        if (solved.status() == PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE) {
-            return failure(
-                CycleExternalDemandStatus.UNREPRESENTABLE,
-                cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                solved.trace()
-                    .diagnostics()
-                    .stream()
-                    .filter(
-                        diagnostic -> diagnostic.code()
-                            == cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic.Code.EXECUTION_AMOUNT_UNREPRESENTABLE)
-                    .map(cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic::message)
-                    .findFirst()
-                    .orElse("External DAG plan exceeds AE2 long range"));
+            return failure(CycleExternalDemandStatus.OVERFLOW, JdkCompat.mapOf(), "External DAG arithmetic overflow");
         }
         return failure(
             CycleExternalDemandStatus.UNSUPPORTED,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
             "External demands=" + demands
                 + " status="
                 + solved.status()
@@ -373,44 +507,22 @@ final class ExternalDemandPlanner {
     private FilteredRoute filteredRoute(CompiledNetwork network, Set<AEKey> forbiddenMembers,
         Set<IPatternDetails> forbiddenPatterns, AEKey goal, ECOCancellation cancellation) throws InterruptedException {
         cancellation.checkpoint();
-        FilteredRouteKey key = new FilteredRouteKey(
-            forbiddenMembers,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(forbiddenPatterns),
-            goal);
+        FilteredRouteKey key = new FilteredRouteKey(forbiddenMembers, JdkCompat.setCopyOf(forbiddenPatterns), goal);
         FilteredRoute cached = filteredRoutes.get(key);
         if (cached != null) return cached;
-        Map<AEKey, List<cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern>> producers = new LinkedHashMap<>();
-        // Exclude only physical patterns owned by this component, retaining independent seed producers.
-        network.producers()
-            .forEach(
-                (material, candidates) -> producers.put(
-                    material,
-                    candidates.stream()
-                        .filter(pattern -> !forbiddenPatterns.contains(pattern.details()))
-                        .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList())));
-        int patterns = producers.values()
-            .stream()
-            .mapToInt(List::size)
-            .sum();
-        int edges = producers.values()
-            .stream()
-            .flatMap(List::stream)
-            .mapToInt(
-                p -> p.inputs()
-                    .size())
-            .sum();
-        CompiledNetwork filtered = new CompiledNetwork(
-            goal,
-            producers,
-            network.emittable()
-                .stream()
-                .filter(material -> !forbiddenMembers.contains(material))
-                .collect(java.util.stream.Collectors.toSet()),
-            patterns,
-            edges);
+        // Startup candidates of one component differ only in their first boundary root; the whole-network
+        // producer filter depends on the component alone, so only the goal-reachable graph is rebuilt per root.
+        CompiledNetwork base = filteredNetworks.computeIfAbsent(
+            new FilteredNetworkKey(key.members(), key.excluded()),
+            ignored -> filterNetwork(network, goal, forbiddenMembers, forbiddenPatterns));
+        CompiledNetwork filtered = base.withGoal(goal);
         var graph = graphBuilder.build(filtered, cancellation);
         var selection = routeSelector.select(graph, cancellation);
-        long weight = (long) patterns + edges + producers.size();
+        // The producer tables are shared with every other goal of this component; an entry only retains its
+        // goal-reachable graph and selection. Weighing it by the whole network meant large packs never cached.
+        long weight = (long) graph.nodes()
+            .size() + graph.edges()
+                .size();
         FilteredRoute result = new FilteredRoute(filtered, selection, (int) Math.min(Integer.MAX_VALUE, weight));
         if (!selection.budgetExhausted() && weight <= MAX_FILTERED_ROUTE_WEIGHT) {
             while (!filteredRoutes.isEmpty() && (filteredRoutes.size() >= MAX_FILTERED_ROUTE_ENTRIES
@@ -428,20 +540,48 @@ final class ExternalDemandPlanner {
         return result;
     }
 
-    private static Outcome failure(CycleExternalDemandStatus status, Map<AEKey, Long> missing, String diagnostic) {
-        return new Outcome(
-            status,
-            new KeyCounter(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-            missing,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            diagnostic);
+    private static CompiledNetwork filterNetwork(CompiledNetwork network, AEKey goal, Set<AEKey> forbiddenMembers,
+        Set<IPatternDetails> forbiddenPatterns) {
+        Map<AEKey, List<cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern>> producers = new LinkedHashMap<>();
+        // Exclude only physical patterns owned by this component, retaining independent seed producers.
+        network.producers()
+            .forEach(
+                (material, candidates) -> producers.put(
+                    material,
+                    candidates.stream()
+                        .filter(pattern -> !forbiddenPatterns.contains(pattern.details()))
+                        .collect(JdkCompat.toList())));
+        int patterns = producers.values()
+            .stream()
+            .mapToInt(List::size)
+            .sum();
+        int edges = producers.values()
+            .stream()
+            .flatMap(List::stream)
+            .mapToInt(
+                p -> p.inputs()
+                    .size())
+            .sum();
+        return new CompiledNetwork(
+            goal,
+            producers,
+            network.emittable()
+                .stream()
+                .filter(material -> !forbiddenMembers.contains(material))
+                .collect(java.util.stream.Collectors.toSet()),
+            patterns,
+            edges);
     }
 
-    private static Map<AEKey, Long> positive(KeyCounter counter) {
-        Map<AEKey, Long> result = new LinkedHashMap<>();
-        for (var entry : counter) if (entry.getLongValue() > 0) result.put(entry.getKey(), entry.getLongValue());
-        return result;
+    private static Outcome failure(CycleExternalDemandStatus status, Map<AEKey, PlannerAmount> missing,
+        String diagnostic) {
+        return new Outcome(
+            status,
+            JdkCompat.mapOf(),
+            JdkCompat.listOf(),
+            missing,
+            JdkCompat.setOf(),
+            JdkCompat.mapOf(),
+            diagnostic);
     }
 }

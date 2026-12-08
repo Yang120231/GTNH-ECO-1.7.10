@@ -45,11 +45,9 @@ public final class ECOExactCraftingPlan implements ICraftingPlan {
         // Cycle solvers record startup reservations on the component. They are part of the same
         // order-wide material ledger even when the normal used-items projection is empty.
         for (var component : result.components()) {
-            component.stockReservations()
-                .forEach((key, amount) -> {
-                    if (amount == null || amount <= 0) return;
-                    stockAmounts.merge(key, PlannerAmount.of(amount), PlannerAmount::max);
-                });
+            component.plannerStockReservations()
+                .forEach(
+                    (key, amount) -> { if (amount.signum() > 0) stockAmounts.merge(key, amount, PlannerAmount::max); });
         }
         var stock = new LinkedHashMap<AEKey, BigInteger>();
         var emitted = new LinkedHashMap<AEKey, BigInteger>();

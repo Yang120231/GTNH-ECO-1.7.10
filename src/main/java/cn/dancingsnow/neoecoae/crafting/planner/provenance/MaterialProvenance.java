@@ -9,10 +9,12 @@ import java.util.UUID;
 import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** Mutable solve-local ledger for material sources and unconsumed byproduct credit. */
 public final class MaterialProvenance {
 
+    private final MaterialProvenance parent;
     private final Map<AEKey, Map<MaterialSource, PlannerAmount>> suppliers = new LinkedHashMap<>();
     private final Map<AEKey, Map<IPatternDetails, PlannerAmount>> creditLedger = new LinkedHashMap<>();
     private final Map<UUID, MaterialDemand> demands = new LinkedHashMap<>();
@@ -27,12 +29,62 @@ public final class MaterialProvenance {
         PlannerAmount amount = PlannerAmount.ZERO;
     }
 
+    public MaterialProvenance() {
+        this(null);
+    }
+
+    private MaterialProvenance(MaterialProvenance parent) {
+        this.parent = parent;
+    }
+
+    /** Forks a trial while keeping the parent unchanged until one trial is committed or all are discarded. */
+    public MaterialProvenance forkTrial() {
+        MaterialProvenance trial = new MaterialProvenance(this);
+        trial.copyLiveState(this);
+        return trial;
+    }
+
+    /** Commits one direct trial; neither it nor its siblings may be used afterwards. */
+    public void commitTrial(MaterialProvenance trial) {
+        if (trial.parent != this) throw new IllegalArgumentException("Not a direct provenance trial");
+        demands.putAll(trial.demands);
+        allocations.addAll(trial.allocations);
+        allocated.putAll(trial.allocated);
+        copyLiveState(trial);
+    }
+
+    private void copyLiveState(MaterialProvenance source) {
+        suppliers.clear();
+        source.suppliers.forEach((key, entries) -> suppliers.put(key, new LinkedHashMap<>(entries)));
+        creditLedger.clear();
+        source.creditLedger.forEach((key, entries) -> creditLedger.put(key, new LinkedHashMap<>(entries)));
+        pending.clear();
+        source.pending.forEach((key, bucket) -> {
+            PendingDemands copy = new PendingDemands();
+            copy.demands.putAll(bucket.demands);
+            copy.amount = bucket.amount;
+            pending.put(key, copy);
+        });
+    }
+
+    private MaterialDemand findDemand(UUID id) {
+        MaterialDemand demand = demands.get(id);
+        return demand != null || parent == null ? demand : parent.findDemand(id);
+    }
+
+    private PlannerAmount allocatedAmount(UUID id) {
+        PlannerAmount amount = allocated.get(id);
+        if (amount != null) return amount;
+        return parent == null || demands.containsKey(id) ? PlannerAmount.ZERO : parent.allocatedAmount(id);
+    }
+
     public void register(MaterialDemand demand) {
-        MaterialDemand previous = demands.putIfAbsent(demand.id(), demand);
+        MaterialDemand previous = findDemand(demand.id());
         if (previous != null && !previous.equals(demand)) {
             throw new IllegalStateException("Conflicting demand identity: " + demand.id());
         }
         if (previous == null) {
+            demands.put(demand.id(), demand);
             PendingDemands bucket = pending.computeIfAbsent(demand.key(), ignored -> new PendingDemands());
             bucket.demands.put(demand.id(), demand);
             bucket.amount = bucket.amount.add(demand.amount());
@@ -40,16 +92,22 @@ public final class MaterialProvenance {
     }
 
     public PlannerAmount remaining(MaterialDemand demand) {
-        if (!demand.equals(demands.get(demand.id()))) {
+        if (!demand.equals(findDemand(demand.id()))) {
             throw new IllegalStateException("Unregistered demand: " + demand.id());
         }
         return demand.amount()
-            .subtract(allocated.getOrDefault(demand.id(), PlannerAmount.ZERO));
+            .subtract(allocatedAmount(demand.id()));
     }
 
     public PlannerAmount pendingAmount(AEKey key) {
         PendingDemands bucket = pending.get(key);
         return bucket == null ? PlannerAmount.ZERO : bucket.amount;
+    }
+
+    /** Snapshot for demand-specific matching while allocations mutate the pending bucket. */
+    public List<MaterialDemand> pendingDemands(AEKey key) {
+        PendingDemands bucket = pending.get(key);
+        return bucket == null ? JdkCompat.listOf() : JdkCompat.listCopyOf(bucket.demands.values());
     }
 
     /** Apportions an aggregated numeric draw to the original demands in registration order. */
@@ -74,7 +132,11 @@ public final class MaterialProvenance {
             SupplyAllocation allocation = new SupplyAllocation(demand.id(), material, source, take);
             if (recordSupply) supplied(material, source, take);
             allocations.add(allocation);
-            allocated.merge(demand.id(), take, PlannerAmount::add);
+            allocated.put(
+                demand.id(),
+                demand.amount()
+                    .subtract(remaining)
+                    .add(take));
             bucket.amount = bucket.amount.subtract(take);
             if (take.equals(remaining)) iterator.remove();
             left = left.subtract(take);
@@ -117,6 +179,7 @@ public final class MaterialProvenance {
 
     /** Resolves a deferred numeric promise after the owning cycle has selected its physical work. */
     public void resolveDeferred(AEKey key, IPatternDetails pattern, MaterialSource resolved) {
+        requireCommittedLedger();
         for (int i = 0; i < allocations.size(); i++) {
             SupplyAllocation allocation = allocations.get(i);
             if (!allocation.material()
@@ -135,6 +198,7 @@ public final class MaterialProvenance {
 
     /** A delegated cycle that needs no firings supplies its output from reserved stock. */
     public void resolveStockSatisfiedCycle(int componentId) {
+        requireCommittedLedger();
         MaterialSource.CycleOutput cycleOutput = new MaterialSource.CycleOutput(componentId);
         for (int i = 0; i < allocations.size(); i++) {
             SupplyAllocation allocation = allocations.get(i);
@@ -161,19 +225,25 @@ public final class MaterialProvenance {
     /** The material may be a concrete component-sensitive alternative to the demand's key. */
     public void allocate(MaterialDemand demand, AEKey material, MaterialSource source, PlannerAmount amount) {
         SupplyAllocation allocation = new SupplyAllocation(demand.id(), material, source, amount);
-        if (remaining(demand).compareTo(amount) < 0) {
+        PlannerAmount remaining = remaining(demand);
+        if (remaining.compareTo(amount) < 0) {
             throw new IllegalStateException("Demand over-allocation: " + demand.id());
         }
         supplied(material, source, amount);
         allocations.add(allocation);
-        allocated.merge(demand.id(), amount, PlannerAmount::add);
+        allocated.put(
+            demand.id(),
+            demand.amount()
+                .subtract(remaining)
+                .add(amount));
         subtractPending(demand, amount);
     }
 
     /** Consumes credit and assigns it to one demand atomically. Unused credit creates no allocation. */
     public void consumeCredit(MaterialDemand demand, AEKey material, PlannerAmount amount) {
         requirePositive(amount);
-        if (remaining(demand).compareTo(amount) < 0) {
+        PlannerAmount remaining = remaining(demand);
+        if (remaining.compareTo(amount) < 0) {
             throw new IllegalStateException("Demand over-allocation: " + demand.id());
         }
         Map<IPatternDetails, PlannerAmount> consumed = previewCredit(material, amount);
@@ -189,7 +259,11 @@ public final class MaterialProvenance {
             });
         applyCreditDraw(material, consumed);
         allocations.addAll(planned);
-        allocated.merge(demand.id(), amount, PlannerAmount::add);
+        allocated.put(
+            demand.id(),
+            demand.amount()
+                .subtract(remaining)
+                .add(amount));
         subtractPending(demand, amount);
     }
 
@@ -266,6 +340,8 @@ public final class MaterialProvenance {
     }
 
     public void mergeSuppliersFrom(MaterialProvenance other) {
+        requireCommittedLedger();
+        other.requireCommittedLedger();
         // Validate before mutating either source totals or demand allocations.
         for (MaterialDemand demand : other.demands.values()) {
             MaterialDemand previous = demands.get(demand.id());
@@ -293,6 +369,8 @@ public final class MaterialProvenance {
 
     public void replaceWith(MaterialProvenance other) {
         if (other == this) return;
+        requireCommittedLedger();
+        other.requireCommittedLedger();
         suppliers.clear();
         creditLedger.clear();
         demands.clear();
@@ -311,7 +389,12 @@ public final class MaterialProvenance {
     }
 
     public ExecutionProvenance freeze() {
+        requireCommittedLedger();
         return new ExecutionProvenance(suppliers, demands, allocations);
+    }
+
+    private void requireCommittedLedger() {
+        if (parent != null) throw new IllegalStateException("Operation requires committed provenance");
     }
 
     private static void requirePositive(PlannerAmount amount) {

@@ -8,11 +8,12 @@ import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.component.ComponentDependency;
 import cn.dancingsnow.neoecoae.crafting.planner.component.CycleComponent;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** Minimal stable boundary for the cycle implementation. Amounts are request state, not graph state. */
 @com.github.bsideup.jabel.Desugar
-public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requiredOutputs,
-    Map<AEKey, PlannerAmount> plannerRequiredOutputs, Map<AEKey, Long> availableRelevantStock,
+public record CycleSolveRequest(CycleComponent component, Map<AEKey, PlannerAmount> plannerRequiredOutputs,
+    Map<AEKey, PlannerAmount> plannerRelevantStock, java.util.Set<AEKey> unboundedStock,
     List<ComponentDependency> externalResourceBoundary, PlannerOptions options,
     Map<AEKey, PlannerAmount> boundaryImportCaps) {
 
@@ -22,11 +23,12 @@ public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requi
         PlannerOptions options) {
         this(
             component,
-            requiredOutputs,
             exact(requiredOutputs),
-            availableRelevantStock,
+            exact(availableRelevantStock),
+            JdkCompat.setOf(),
             externalResourceBoundary,
-            options);
+            options,
+            JdkCompat.mapOf());
     }
 
     /** Exact planner request constructor; the legacy map is only a representable compatibility projection. */
@@ -35,17 +37,36 @@ public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requi
         List<ComponentDependency> externalResourceBoundary, PlannerOptions options) {
         this(
             component,
-            requiredOutputs,
             plannerRequiredOutputs,
-            availableRelevantStock,
+            exact(availableRelevantStock),
+            JdkCompat.setOf(),
             externalResourceBoundary,
             options,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+            JdkCompat.mapOf());
+    }
+
+    public CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requiredOutputs,
+        Map<AEKey, PlannerAmount> plannerRequiredOutputs, Map<AEKey, Long> availableRelevantStock,
+        List<ComponentDependency> externalResourceBoundary, PlannerOptions options,
+        Map<AEKey, PlannerAmount> boundaryImportCaps) {
+        this(
+            component,
+            plannerRequiredOutputs,
+            exact(availableRelevantStock),
+            JdkCompat.setOf(),
+            externalResourceBoundary,
+            options,
+            boundaryImportCaps);
     }
 
     public CycleSolveRequest {
+        // The cache key and the solver must see exactly the same marking, even if the caller reuses a map.
+        plannerRequiredOutputs = JdkCompat.mapCopyOf(plannerRequiredOutputs);
+        plannerRelevantStock = JdkCompat.mapCopyOf(plannerRelevantStock);
+        unboundedStock = JdkCompat.setCopyOf(unboundedStock);
+        externalResourceBoundary = JdkCompat.listCopyOf(externalResourceBoundary);
         if (options == null) options = new PlannerOptions();
-        if (boundaryImportCaps == null) boundaryImportCaps = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
+        boundaryImportCaps = boundaryImportCaps == null ? JdkCompat.mapOf() : JdkCompat.mapCopyOf(boundaryImportCaps);
     }
 
     /** Caps bound the total amount imported over the whole witness; uncapped boundary keys stay unlimited. */
@@ -55,12 +76,12 @@ public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requi
         }
         return new CycleSolveRequest(
             component,
-            requiredOutputs,
             plannerRequiredOutputs,
-            availableRelevantStock,
+            plannerRelevantStock,
+            unboundedStock,
             externalResourceBoundary,
             options,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(caps));
+            caps);
     }
 
     @com.github.bsideup.jabel.Desugar
@@ -81,7 +102,7 @@ public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requi
     }
 
     public long requiredOutput(AEKey key) {
-        return Math.max(0L, requiredOutputs.getOrDefault(key, 0L));
+        return requiredOutputAmount(key).longValueSaturated();
     }
 
     public PlannerAmount requiredOutputAmount(AEKey key) {
@@ -90,7 +111,26 @@ public record CycleSolveRequest(CycleComponent component, Map<AEKey, Long> requi
     }
 
     public long stockOf(AEKey key) {
-        return Math.max(0L, availableRelevantStock.getOrDefault(key, 0L));
+        return stockAmountOf(key).longValueSaturated();
+    }
+
+    public PlannerAmount stockAmountOf(AEKey key) {
+        return plannerRelevantStock.getOrDefault(key, PlannerAmount.ZERO)
+            .max(PlannerAmount.ZERO);
+    }
+
+    public Map<AEKey, Long> requiredOutputs() {
+        return bounded(plannerRequiredOutputs);
+    }
+
+    public Map<AEKey, Long> availableRelevantStock() {
+        return bounded(plannerRelevantStock);
+    }
+
+    private static Map<AEKey, Long> bounded(Map<AEKey, PlannerAmount> amounts) {
+        Map<AEKey, Long> result = new LinkedHashMap<>();
+        amounts.forEach((key, amount) -> result.put(key, amount.longValueSaturated()));
+        return result;
     }
 
     private static Map<AEKey, PlannerAmount> exact(Map<AEKey, Long> amounts) {

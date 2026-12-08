@@ -3,6 +3,7 @@ package cn.dancingsnow.neoecoae.crafting.planner.solve;
 import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /** Immutable exact stock shared by calculation probes and candidate retries. */
 public final class PlannerInventorySnapshot {
@@ -24,17 +25,17 @@ public final class PlannerInventorySnapshot {
         inventory = positive;
         this.keys = new AEKey[inventory.size()];
         this.amounts = new PlannerAmount[inventory.size()];
-        this.unboundedKeys = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(unboundedKeys);
+        this.unboundedKeys = JdkCompat.setCopyOf(unboundedKeys);
         int index = 0;
         for (var entry : inventory.entrySet()) {
             keys[index] = entry.getKey();
             amounts[index++] = entry.getValue();
         }
-        this.exactAmounts = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(inventory);
+        this.exactAmounts = JdkCompat.mapCopyOf(inventory);
     }
 
     public static PlannerInventorySnapshot of(KeyCounter inventory) {
-        return of(inventory, cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf());
+        return of(inventory, JdkCompat.setOf());
     }
 
     public static PlannerInventorySnapshot of(KeyCounter inventory, java.util.Set<AEKey> unboundedKeys) {
@@ -49,6 +50,33 @@ public final class PlannerInventorySnapshot {
     public static PlannerInventorySnapshot exact(java.util.Map<AEKey, PlannerAmount> inventory,
         java.util.Set<AEKey> unboundedKeys) {
         return new PlannerInventorySnapshot(inventory, unboundedKeys);
+    }
+
+    private Integer contentHash;
+
+    int contentHash() {
+        Integer hash = contentHash;
+        if (hash == null) contentHash = hash = 31 * exactAmounts.hashCode() + unboundedKeys.hashCode();
+        return hash;
+    }
+
+    boolean sameContent(PlannerInventorySnapshot other) {
+        return this == other || contentHash() == other.contentHash() && unboundedKeys.equals(other.unboundedKeys)
+            && exactAmounts.equals(other.exactAmounts);
+    }
+
+    PlannerInventorySnapshot remainingAfter(java.util.Map<AEKey, PlannerAmount> consumed,
+        java.util.Set<AEKey> unbounded) {
+        if (unbounded.equals(unboundedKeys)) return withoutReserved(consumed);
+        java.util.Map<AEKey, PlannerAmount> remaining = new java.util.LinkedHashMap<>(exactAmounts);
+        consumed.forEach((key, used) -> {
+            if (!unbounded.contains(key) && remaining.containsKey(key)) remaining.put(
+                key,
+                remaining.get(key)
+                    .subtract(used)
+                    .max(PlannerAmount.ZERO));
+        });
+        return exact(remaining, unbounded);
     }
 
     public java.util.Map<AEKey, PlannerAmount> amounts() {

@@ -25,6 +25,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingService;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.PatternRuntime;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 import cn.dancingsnow.neoecoae.platform.minecraft.ResourceLocation;
 
 public final class ECOCraftingPlannerService {
@@ -51,6 +52,7 @@ public final class ECOCraftingPlannerService {
         private final Set<ResourceLocation> fuzzyPlanningItemIds;
         private ECOPlanningBudget planningBudget;
         private volatile CompiledNetwork compiled;
+        private volatile cn.dancingsnow.neoecoae.crafting.planner.route.AcyclicRoutePlan ordinaryRoute;
         private volatile CondensationGraph condensation;
         private volatile ActiveRouteSelector.Selection activeSelection;
         private volatile long compiledContractGeneration = -1L;
@@ -78,9 +80,8 @@ public final class ECOCraftingPlannerService {
             this.inventory = inventorySnapshot.toKeyCounter();
             this.cyclePlanningEnabled = cyclePlanningEnabled;
             this.ignorePatternSubstitutions = ignorePatternSubstitutions;
-            this.fuzzyPlanningItemIds = fuzzyPlanningItemIds == null
-                ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf()
-                : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setCopyOf(fuzzyPlanningItemIds);
+            this.fuzzyPlanningItemIds = fuzzyPlanningItemIds == null ? JdkCompat.setOf()
+                : JdkCompat.setCopyOf(fuzzyPlanningItemIds);
         }
 
         public ECOPlanningResult plan(long amount, boolean simulation, ECOCancellation cancellation)
@@ -110,37 +111,43 @@ public final class ECOCraftingPlannerService {
             try {
                 ensureCompiled(cancellation);
                 ComponentPlanner.Outcome solved;
-                if (activeSelection == null) synchronized (initializationLock) {
-                    if (activeSelection == null) {
-                        budgetStage = "route_selection";
-                        activeSelection = componentPlanner
-                            .selectRoutes(condensation, cyclePlanningEnabled, cancellation);
+                if (ordinaryRoute != null) {
+                    budgetStage = "ordinary_dag";
+                    solved = componentPlanner
+                        .planOrdinary(compiled, ordinaryRoute, inventorySnapshot, amount, cancellation);
+                } else {
+                    if (activeSelection == null) synchronized (initializationLock) {
+                        if (activeSelection == null) {
+                            budgetStage = "route_selection";
+                            activeSelection = componentPlanner
+                                .selectRoutes(condensation, cyclePlanningEnabled, cancellation);
+                        }
                     }
+                    budgetStage = "component_planning";
+                    solved = componentPlanner.planWithRouteFallback(
+                        compiled,
+                        condensation,
+                        activeSelection,
+                        inventory,
+                        inventorySnapshot,
+                        amount,
+                        cyclePlanningEnabled,
+                        ignorePatternSubstitutions,
+                        cancellation,
+                        candidate -> {
+                            ECOPlanningResult ready = buildResult(
+                                candidate,
+                                amount,
+                                simulation,
+                                startedNanos,
+                                accepted[0] == null ? callerCancellation : searchCancellation);
+                            if (!ECOPlanningImprovements.executable(ready)) return false;
+                            if (accepted[0] == null || ECOPlanningImprovements.better(ready, accepted[0]))
+                                accepted[0] = ready;
+                            if (callerCancellation.improveCompletedPlans()) sharedBudget.beginOptimization();
+                            return true;
+                        });
                 }
-                budgetStage = "component_planning";
-                solved = componentPlanner.planWithRouteFallback(
-                    compiled,
-                    condensation,
-                    activeSelection,
-                    inventory,
-                    inventorySnapshot,
-                    amount,
-                    cyclePlanningEnabled,
-                    ignorePatternSubstitutions,
-                    cancellation,
-                    candidate -> {
-                        ECOPlanningResult ready = buildResult(
-                            candidate,
-                            amount,
-                            simulation,
-                            startedNanos,
-                            accepted[0] == null ? callerCancellation : searchCancellation);
-                        if (!ECOPlanningImprovements.executable(ready)) return false;
-                        if (accepted[0] == null || ECOPlanningImprovements.better(ready, accepted[0]))
-                            accepted[0] = ready;
-                        if (callerCancellation.improveCompletedPlans()) sharedBudget.beginOptimization();
-                        return true;
-                    });
                 callerCancellation.checkpoint();
                 ECOPlanningResult result = accepted[0] != null ? accepted[0]
                     : buildResult(solved, amount, simulation, startedNanos, callerCancellation);
@@ -167,9 +174,9 @@ public final class ECOCraftingPlannerService {
                     PlanningStatus.CANCELLED,
                     bridge.unsupported(goal, amount),
                     trace,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
                     elapsedSince(startedNanos));
                 attach(result);
                 return result;
@@ -189,9 +196,9 @@ public final class ECOCraftingPlannerService {
                     PlanningStatus.CYCLE_UNRESOLVED,
                     bridge.unsupported(goal, amount),
                     trace,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
                     elapsedSince(startedNanos));
                 attach(result);
                 return result;
@@ -219,9 +226,9 @@ public final class ECOCraftingPlannerService {
                     PlanningStatus.INTERNAL_ERROR,
                     bridge.unsupported(goal, amount),
                     trace,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
                     elapsedSince(startedNanos));
                 attach(result);
                 return result;
@@ -291,7 +298,7 @@ public final class ECOCraftingPlannerService {
         }
 
         private void ensureCompiled(ECOCancellation cancellation) throws InterruptedException {
-            if (compiled != null && condensation != null
+            if (compiled != null && (condensation != null || ordinaryRoute != null)
                 && compiledContractGeneration == PatternRuntime.reloadGeneration()) {
                 return;
             }
@@ -299,6 +306,7 @@ public final class ECOCraftingPlannerService {
                 long contractGeneration = PatternRuntime.reloadGeneration();
                 if (compiledContractGeneration != contractGeneration) {
                     compiled = null;
+                    ordinaryRoute = null;
                     condensation = null;
                     activeSelection = null;
                 }
@@ -312,6 +320,7 @@ public final class ECOCraftingPlannerService {
                     fuzzyPlanningItemIds);
                 if (cached != null) {
                     compiled = cached.network();
+                    ordinaryRoute = cached.ordinaryRoute();
                     condensation = cached.condensation();
                     compiledContractGeneration = contractGeneration;
                     compiledProviderRevision = providerRevision;
@@ -321,13 +330,16 @@ public final class ECOCraftingPlannerService {
                     compiled = compiler
                         .compile(craftingService, goal, cyclePlanningEnabled, fuzzyPlanningItemIds, cancellation);
                 }
-                if (condensation == null) {
+                if (fuzzyPlanningItemIds.isEmpty())
+                    ordinaryRoute = AcyclicCraftingSolver.ordinaryRoute(compiled, cancellation);
+                if (ordinaryRoute == null && condensation == null) {
                     var graph = graphBuilder.build(compiled, cancellation);
                     var sccs = sccAnalyzer.analyze(graph, cancellation);
                     condensation = CondensationGraph.build(graph, sccs, cancellation);
                 }
                 if (contractGeneration != PatternRuntime.reloadGeneration()) {
                     compiled = null;
+                    ordinaryRoute = null;
                     condensation = null;
                     throw new IllegalStateException("PATTERN_CONTRACT_CHANGED_DURING_COMPILATION");
                 }
@@ -340,7 +352,7 @@ public final class ECOCraftingPlannerService {
                     goal,
                     cyclePlanningEnabled,
                     fuzzyPlanningItemIds,
-                    new CompiledStructureCache.Structure(compiled, condensation));
+                    new CompiledStructureCache.Structure(compiled, condensation, ordinaryRoute));
             }
         }
 
@@ -359,10 +371,11 @@ public final class ECOCraftingPlannerService {
                 ? new CompiledNetwork(
                     goal,
                     compiled.producers(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
+                    JdkCompat.setOf(),
                     compiled.reachablePatternCount(),
                     compiled.edgeCount())
                 : compiled;
+            fork.ordinaryRoute = ordinaryRoute;
             fork.condensation = condensation;
             fork.compiledContractGeneration = compiledContractGeneration;
             fork.compiledProviderRevision = compiledProviderRevision;
@@ -385,7 +398,7 @@ public final class ECOCraftingPlannerService {
         }
 
         boolean isStructureCurrent() {
-            return compiled != null && condensation != null
+            return compiled != null && (condensation != null || ordinaryRoute != null)
                 && compiledProviderRevision >= 0
                 && compiledProviderRevision == CompiledStructureCache.revision(craftingService)
                 && compiledContractGeneration == PatternRuntime.reloadGeneration();
@@ -473,13 +486,7 @@ public final class ECOCraftingPlannerService {
     }
 
     public Session createSession(ICraftingService service, AEKey goal, KeyCounter inventory) {
-        return new Session(
-            service,
-            goal,
-            inventory,
-            false,
-            false,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf());
+        return new Session(service, goal, inventory, false, false, JdkCompat.setOf());
     }
 
     public Session createSession(ICraftingService service, AEKey goal, PlannerInventorySnapshot inventory,
@@ -509,13 +516,7 @@ public final class ECOCraftingPlannerService {
 
     public Session createSession(ICraftingService service, AEKey goal, KeyCounter inventory,
         boolean cyclePlanningEnabled) {
-        return new Session(
-            service,
-            goal,
-            inventory,
-            cyclePlanningEnabled,
-            false,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf());
+        return new Session(service, goal, inventory, cyclePlanningEnabled, false, JdkCompat.setOf());
     }
 
     public Session createSession(ICraftingService service, AEKey goal, KeyCounter inventory,
@@ -526,7 +527,7 @@ public final class ECOCraftingPlannerService {
             inventory,
             cyclePlanningEnabled,
             ignorePatternSubstitutions,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf());
+            JdkCompat.setOf());
     }
 
     public Session createSession(ICraftingService service, AEKey goal, KeyCounter inventory,

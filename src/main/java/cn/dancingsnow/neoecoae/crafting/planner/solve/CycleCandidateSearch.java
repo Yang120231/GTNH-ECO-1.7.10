@@ -11,6 +11,7 @@ import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOCancellation;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningBudget;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledNetwork;
+import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
 import cn.dancingsnow.neoecoae.crafting.planner.component.CycleComponent;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveRequest;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveResult;
@@ -18,6 +19,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveStatus;
 import cn.dancingsnow.neoecoae.crafting.planner.graph.CondensationGraph;
 import cn.dancingsnow.neoecoae.crafting.planner.result.CycleExternalDemandStatus;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /**
  * Chooses which firing vector of one cyclic component is handed to the external supply check: the solved vector first,
@@ -39,19 +41,19 @@ final class CycleCandidateSearch {
      * alternative branch was closed by proof.
      */
     @com.github.bsideup.jabel.Desugar
-    record Supplied(CycleSolveResult result, Map<AEKey, PlannerAmount> targets, Map<AEKey, Long> initialReservations,
-        Map<AEKey, Long> additionalReservations, ExternalDemandPlanner.Outcome external, Map<AEKey, PlannerAmount> caps,
-        boolean searched, boolean complete) {}
+    record Supplied(CycleSolveResult result, Map<AEKey, PlannerAmount> targets,
+        Map<AEKey, PlannerAmount> initialReservations, Map<AEKey, PlannerAmount> additionalReservations,
+        ExternalDemandPlanner.Outcome external, Map<AEKey, PlannerAmount> caps, boolean searched, boolean complete) {}
 
     private final CompiledNetwork network;
     private final CondensationGraph condensation;
     private final Map<AEKey, Integer> choices;
     private final CycleComponent cycle;
     private final Map<AEKey, PlannerAmount> exactRequiredOutputs;
-    private final Map<AEKey, Long> stock;
-    private final Map<AEKey, Long> solveStock;
+    private final Map<AEKey, PlannerAmount> stock;
+    private final Map<AEKey, PlannerAmount> solveStock;
     private final Map<AEKey, PlannerAmount> stockReservations;
-    private final Map<AEKey, Long> plannedCycleInputs;
+    private final Map<AEKey, PlannerAmount> plannedCycleInputs;
     private final PlannerInventorySnapshot inventory;
     private final SolveState base;
     private final boolean ignorePatternSubstitutions;
@@ -63,10 +65,11 @@ final class CycleCandidateSearch {
     private boolean complete;
 
     CycleCandidateSearch(CompiledNetwork network, CondensationGraph condensation, Map<AEKey, Integer> choices,
-        CycleComponent cycle, Map<AEKey, PlannerAmount> exactRequiredOutputs, Map<AEKey, Long> stock,
-        Map<AEKey, Long> solveStock, Map<AEKey, PlannerAmount> stockReservations, Map<AEKey, Long> plannedCycleInputs,
-        PlannerInventorySnapshot inventory, SolveState base, boolean ignorePatternSubstitutions,
-        CycleFailureCache failures, ExternalDemandPlanner externalDemandPlanner, ECOCancellation cancellation) {
+        CycleComponent cycle, Map<AEKey, PlannerAmount> exactRequiredOutputs, Map<AEKey, PlannerAmount> stock,
+        Map<AEKey, PlannerAmount> solveStock, Map<AEKey, PlannerAmount> stockReservations,
+        Map<AEKey, PlannerAmount> plannedCycleInputs, PlannerInventorySnapshot inventory, SolveState base,
+        boolean ignorePatternSubstitutions, CycleFailureCache failures, ExternalDemandPlanner externalDemandPlanner,
+        ECOCancellation cancellation) {
         this.network = network;
         this.condensation = condensation;
         this.choices = choices;
@@ -86,26 +89,24 @@ final class CycleCandidateSearch {
 
     /** Checks the boundary supply of a candidate; on a supply failure, searches other firing vectors by import caps. */
     Supplied supply(Candidate candidate) throws InterruptedException {
-        Supplied root = attempt(
-            candidate.result(),
-            candidate.targets(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cancellation);
+        Supplied root = attempt(candidate.result(), candidate.targets(), JdkCompat.mapOf(), cancellation);
         if (root.external()
             .solved()
             || !closable(
                 root.external()
                     .status()))
             return root;
+        // Import caps cannot improve a single fixed transition already firing the minimum number of times.
+        if (fixedMinimum(candidate)) return root;
         ECOPlanningBudget slice = slice();
         Set<Map<AEKey, PlannerAmount>> visited = new HashSet<>();
-        visited.add(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf());
+        visited.add(JdkCompat.mapOf());
         pending.clear();
         knownCaps.clear();
         complete = true;
         int rounds = 0;
         try {
-            derive(root, cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(), slice);
+            derive(root, JdkCompat.mapOf(), slice);
             while (!pending.isEmpty()) {
                 if (rounds >= MAX_SUPPLY_ROUNDS) {
                     complete = false;
@@ -159,14 +160,59 @@ final class CycleCandidateSearch {
             complete);
     }
 
+    private boolean fixedMinimum(Candidate candidate) throws InterruptedException {
+        if (cycle.patterns()
+            .size() != 1
+            || !candidate.result()
+                .hasExactExecutionCounts())
+            return false;
+        CompiledPattern pattern = cycle.patterns()
+            .get(0);
+        if (pattern.specialAnalysis()
+            .special()
+            || !pattern.semantics()
+                .completeForStaticPlanning())
+            return false;
+        PlannerAmount count = candidate.result()
+            .exactPatternTimes()
+            .get(pattern.details());
+        if (count == null || count.signum() <= 0) return false;
+        for (var target : candidate.targets()
+            .entrySet()) {
+            cancellation.checkpoint();
+            AEKey key = target.getKey();
+            if (!cycle.members()
+                .contains(key) || inventory.isUnbounded(key)
+                || cycle.outgoingDependencies()
+                    .stream()
+                    .flatMap(
+                        edge -> edge.relationships()
+                            .stream())
+                    .anyMatch(edge -> key.equals(edge.requiredInput())))
+                continue;
+            PlannerAmount delta = PlannerAmount.ZERO;
+            for (var output : pattern.grossOutputs()) if (key.equals(output.what())) delta = delta.add(output.amount());
+            for (var in : pattern.inputs()) {
+                if (in.ignoresComponents() || in.remainderKey() != null) return false;
+                if (key.equals(in.key())) delta = delta.subtract(in.amountPerPattern());
+            }
+            if (delta.signum() > 0 && solveStock.getOrDefault(key, PlannerAmount.ZERO)
+                .add(delta.multiply(count.subtract(1)))
+                .compareTo(target.getValue()) < 0) return true;
+        }
+        return false;
+    }
+
     private Supplied attempt(CycleSolveResult result, Map<AEKey, PlannerAmount> targets, Map<AEKey, PlannerAmount> caps,
         ECOCancellation cancel) throws InterruptedException {
-        Map<AEKey, Long> initial = ComponentPlanner.cycleInitialReservations(exactRequiredOutputs, stock, result);
-        Map<AEKey, Long> additional = ComponentPlanner.reservationRemainder(initial, stockReservations);
-        Map<AEKey, Long> demands = ComponentPlanner.mergeDemands(result.positiveExternalDemand(), plannedCycleInputs);
+        Map<AEKey, PlannerAmount> initial = ComponentPlanner
+            .cycleInitialReservations(exactRequiredOutputs, stock, result);
+        Map<AEKey, PlannerAmount> additional = ComponentPlanner.reservationRemainder(initial, stockReservations);
+        Map<AEKey, PlannerAmount> demands = ComponentPlanner
+            .mergeDemands(result.positiveExactExternalDemand(), plannedCycleInputs);
         Set<AEKey> delegated = ComponentPlanner
             .delegatedCycleInputs(network, condensation, choices, cycle, demands.keySet());
-        var external = externalDemandPlanner.solveDemands(
+        var external = externalDemandPlanner.solveExactDemands(
             network,
             cycle,
             demands,
@@ -182,28 +228,25 @@ final class CycleCandidateSearch {
     /** Turns one failed vector into tighter global caps, or into one child branch per failing boundary key. */
     private void derive(Supplied failed, Map<AEKey, PlannerAmount> branch, ECOCancellation cancel)
         throws InterruptedException {
-        Map<AEKey, Long> demands = ComponentPlanner.mergeDemands(
+        Map<AEKey, PlannerAmount> demands = ComponentPlanner.mergeDemands(
             failed.result()
-                .positiveExternalDemand(),
+                .positiveExactExternalDemand(),
             plannedCycleInputs);
         Set<AEKey> delegated = ComponentPlanner
             .delegatedCycleInputs(network, condensation, choices, cycle, demands.keySet());
-        Map<AEKey, Long> failing = new LinkedHashMap<>();
+        Map<AEKey, PlannerAmount> failing = new LinkedHashMap<>();
         failed.result()
-            .positiveExternalDemand()
+            .positiveExactExternalDemand()
             .forEach((key, amount) -> {
                 if (delegated.contains(key) || plannedCycleInputs.containsKey(key)) return;
                 // Uncapped demand includes all boundary fuel; a capped witness splits it into owned stock and
                 // extra imports. Probe both portions together before subtracting owned stock from the cap.
-                long owned = Math.min(
-                    solveStock.getOrDefault(key, 0L),
-                    failed.result()
-                        .requiredSeed()
-                        .getOrDefault(key, 0L));
-                PlannerAmount total = PlannerAmount.of(amount)
-                    .add(owned);
-                if (total.fitsLong()) failing.put(key, total.longValueExact());
-                else complete = false;
+                PlannerAmount owned = solveStock.getOrDefault(key, PlannerAmount.ZERO)
+                    .min(
+                        failed.result()
+                            .exactRequiredSeed()
+                            .getOrDefault(key, PlannerAmount.ZERO));
+                failing.put(key, amount.add(owned));
             });
         if (failing.isEmpty()) {
             complete = false;
@@ -212,19 +255,22 @@ final class CycleCandidateSearch {
         boolean tightened = false;
         for (var entry : failing.entrySet()) {
             AEKey key = entry.getKey();
-            long demand = entry.getValue();
-            var single = probe(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(key, demand), cancel);
+            PlannerAmount demand = entry.getValue();
+            var single = probe(JdkCompat.mapOf(key, demand), cancel);
             if (single.solved()) continue;
             if (!closable(single.status())) {
                 complete = false;
                 continue;
             }
-            long lo = 0L;
-            long hi = demand;
+            PlannerAmount lo = PlannerAmount.ZERO;
+            PlannerAmount hi = demand;
             int probes = 0;
-            while (hi - lo > 1 && probes++ < MAX_CAP_PROBES) {
-                long mid = lo + (hi - lo) / 2;
-                var half = probe(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(key, mid), cancel);
+            while (hi.subtract(lo)
+                .compareTo(PlannerAmount.ONE) > 0 && probes++ < MAX_CAP_PROBES) {
+                PlannerAmount mid = lo.add(
+                    hi.subtract(lo)
+                        .divide(PlannerAmount.of(2)));
+                var half = probe(JdkCompat.mapOf(key, mid), cancel);
                 if (half.solved()) lo = mid;
                 else if (closable(half.status())) hi = mid;
                 else {
@@ -232,7 +278,7 @@ final class CycleCandidateSearch {
                     break;
                 }
             }
-            knownCaps.merge(key, importLimit(key, hi - 1), PlannerAmount::min);
+            knownCaps.merge(key, importLimit(key, hi.subtract(PlannerAmount.ONE)), PlannerAmount::min);
             tightened = true;
         }
         if (tightened) {
@@ -247,29 +293,34 @@ final class CycleCandidateSearch {
             .toArray(new AEKey[0]);
         for (int i = keys.length - 1; i >= 0; i--) {
             Map<AEKey, PlannerAmount> child = new LinkedHashMap<>(branch);
-            child.merge(keys[i], importLimit(keys[i], failing.get(keys[i]) - 1), PlannerAmount::min);
+            child.merge(
+                keys[i],
+                importLimit(
+                    keys[i],
+                    failing.get(keys[i])
+                        .subtract(PlannerAmount.ONE)),
+                PlannerAmount::min);
             pending.push(child);
         }
     }
 
     /** CycleSolveRequest caps only imports beyond the stock already present in its marking. */
-    private PlannerAmount importLimit(AEKey key, long totalSupply) {
-        return PlannerAmount.of(totalSupply)
-            .subtract(PlannerAmount.of(solveStock.getOrDefault(key, 0L)))
+    private PlannerAmount importLimit(AEKey key, PlannerAmount totalSupply) {
+        return totalSupply.subtract(solveStock.getOrDefault(key, PlannerAmount.ZERO))
             .max(PlannerAmount.ZERO);
     }
 
     /** The external verdict for these demands alone: no cycle-owned reservations and no delegated suppliers. */
-    private ExternalDemandPlanner.Outcome probe(Map<AEKey, Long> demands, ECOCancellation cancel)
+    private ExternalDemandPlanner.Outcome probe(Map<AEKey, PlannerAmount> demands, ECOCancellation cancel)
         throws InterruptedException {
-        return externalDemandPlanner.solveDemands(
+        return externalDemandPlanner.solveExactDemands(
             network,
             cycle,
             demands,
             inventory,
             base,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.setOf(),
             ignorePatternSubstitutions,
             cancel);
     }
@@ -285,11 +336,12 @@ final class CycleCandidateSearch {
     private CycleSolveRequest request(Map<AEKey, PlannerAmount> targets) {
         return new CycleSolveRequest(
             cycle,
-            ComponentPlanner.representable(targets),
             targets,
             solveStock,
+            inventory.unboundedKeys(),
             cycle.outgoingDependencies(),
-            ComponentPlanner.cycleSolveOptions(cycle));
+            ComponentPlanner.cycleSolveOptions(cycle),
+            JdkCompat.mapOf());
     }
 
     private ECOPlanningBudget slice() {

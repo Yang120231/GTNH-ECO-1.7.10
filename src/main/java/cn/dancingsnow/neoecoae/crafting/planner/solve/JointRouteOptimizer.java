@@ -32,6 +32,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.trace.PlanTraceNode;
 import cn.dancingsnow.neoecoae.crafting.planner.trace.PlannerDiagnostic;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ReferenceSet;
 
@@ -41,8 +42,8 @@ public final class JointRouteOptimizer {
     private boolean budgetExhausted;
     /** Reason, work and time of the last exhausted search; empty when the last search finished. */
     private String exhaustion = "";
-    private Map<AEKey, Long> prefixRequired = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-    private Map<IPatternDetails, PlannerAmount> prefixExecuted = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
+    private Map<AEKey, PlannerAmount> prefixRequired = JdkCompat.mapOf();
+    private Map<IPatternDetails, PlannerAmount> prefixExecuted = JdkCompat.mapOf();
 
     public boolean budgetExhausted() {
         return budgetExhausted;
@@ -87,11 +88,7 @@ public final class JointRouteOptimizer {
             if (!completed && allowOrdered) {
                 // Earliest startup routes are a small candidate problem, never an exclusion proof.
                 // A failed candidate still falls through to the complete advertised network.
-                var startup = bootstrapNetwork(
-                    network,
-                    inventory,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(network.goal()),
-                    bounded);
+                var startup = bootstrapNetwork(network, inventory, JdkCompat.setOf(network.goal()), bounded);
                 if (!startup.producersOf(network.goal())
                     .isEmpty()) proposal = propose(startup, inventory, amount, true, true, bounded);
             }
@@ -123,7 +120,7 @@ public final class JointRouteOptimizer {
         ReferenceSet<IPatternDetails> demandedPatterns = new ReferenceOpenHashSet<>();
         while (!pending.isEmpty()) {
             cancellation.checkpoint();
-            AEKey key = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.removeFirst(pending);
+            AEKey key = JdkCompat.removeFirst(pending);
             if (!demanded.add(key)) continue;
             for (CompiledPattern pattern : network.producersOf(key)) {
                 if (safe(pattern, allowOrdered) && demandedPatterns.add(pattern.details())) pattern.inputs()
@@ -252,18 +249,18 @@ public final class JointRouteOptimizer {
             Set<Map<Integer, PlannerAmount>> attempted = new LinkedHashSet<>();
             Map<Integer, PlannerAmount> lowerBounds = new LinkedHashMap<>();
             while (true) {
-                prefixRequired = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
-                prefixExecuted = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
+                prefixRequired = JdkCompat.mapOf();
+                prefixExecuted = JdkCompat.mapOf();
                 var ordered = orderedProposal(network, inventory, amount, patterns, solution.counts(), cancellation);
                 if (ordered != null) return ordered;
                 if (prefixRequired.isEmpty()) return null;
                 var cycle = new CycleComponent(
                     0,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(network.goal()),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf());
+                    JdkCompat.listOf(network.goal()),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf(),
+                    JdkCompat.listOf());
                 ReferenceSet<IPatternDetails> allowedStartup = new ReferenceOpenHashSet<>();
                 var bootstrap = bootstrapNetwork(network, inventory, prefixRequired.keySet(), cancellation);
                 bootstrap.producers()
@@ -279,14 +276,15 @@ public final class JointRouteOptimizer {
                             patterns.get(i)
                                 .details(),
                             PlannerAmount.ZERO));
-                var external = new ExternalDemandPlanner(new AcyclicCraftingSolver()).solveDemands(
+                var external = new ExternalDemandPlanner(new AcyclicCraftingSolver()).solveExactDemands(
                     bootstrap,
                     cycle,
                     prefixRequired,
                     inventory,
                     new SolveState(inventory),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(),
+                    JdkCompat.mapOf(),
+                    JdkCompat.setOf(),
+                    false,
                     cancellation);
                 if (!external.solved()) return null;
                 for (SolveState supply : external.states()) {
@@ -302,9 +300,7 @@ public final class JointRouteOptimizer {
                     }
                 }
                 repaired.forEach((index, count) -> lowerBounds.merge(index, count, PlannerAmount::max));
-                if (lowerBounds.isEmpty()
-                    || !attempted.add(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(lowerBounds)))
-                    return null;
+                if (lowerBounds.isEmpty() || !attempted.add(JdkCompat.mapCopyOf(lowerBounds))) return null;
                 // This restricted model is a recovery heuristic, not an original-graph infeasibility proof.
                 solution = CycleStateEquation
                     .solveSparseMaterialBalance(net, imports, initial, target, lowerBounds, firstFeasible, quantities);
@@ -345,16 +341,16 @@ public final class JointRouteOptimizer {
                     id,
                     ComponentPlanningResult.Type.ACYCLIC,
                     ComponentPlanningResult.Status.PLANNED,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(task.getKey()),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.setOf(task.getKey()),
+                    JdkCompat.mapOf(),
+                    JdkCompat.setOf(task.getKey()),
+                    JdkCompat.setOf(task.getKey()),
                     null,
                     null,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+                    JdkCompat.mapOf(),
                     "JOINT_ROUTE",
                     null,
                     CycleExecutionDisposition.NOT_REQUIRED,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf()));
+                    JdkCompat.mapOf()));
             trace.addNode(
                 new PlanTraceNode(
                     PlanTraceNode.Kind.PATTERN,
@@ -373,7 +369,7 @@ public final class JointRouteOptimizer {
             PlanningStatus.SUCCESS,
             state,
             trace,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+            JdkCompat.listOf(),
             components,
             order);
     }
@@ -415,7 +411,7 @@ public final class JointRouteOptimizer {
         Set<AEKey> visited = new LinkedHashSet<>();
         while (!pending.isEmpty()) {
             cancellation.checkpoint();
-            AEKey key = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.removeFirst(pending);
+            AEKey key = JdkCompat.removeFirst(pending);
             if (!visited.add(key)) continue;
             List<CompiledPattern> views = network.producersOf(key)
                 .stream()
@@ -423,7 +419,7 @@ public final class JointRouteOptimizer {
                     pattern -> safe(pattern, true) && inputs(pattern).keySet()
                         .stream()
                         .allMatch(input -> ranks.containsKey(input) && ranks.get(input) < ranks.getOrDefault(key, 0)))
-                .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
+                .collect(JdkCompat.toList());
             producers.put(key, views);
             for (var pattern : views) pending.addAll(inputs(pattern).keySet());
         }
@@ -436,7 +432,7 @@ public final class JointRouteOptimizer {
             .forEach((key, views) -> {
                 var advertised = views.stream()
                     .filter(pattern -> retained.contains(pattern.details()))
-                    .collect(cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.toList());
+                    .collect(JdkCompat.toList());
                 if (!advertised.isEmpty()) producers.put(key, advertised);
             });
         return new CompiledNetwork(
@@ -502,58 +498,52 @@ public final class JointRouteOptimizer {
                             .noneMatch(view -> view.details() == pattern.details())))
                 return null;
         }
-        if (selected.isEmpty() || !orderedActivationsCovered(
-            network,
-            selected,
-            firings,
-            amount,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cancellation)) return null;
-        var stock = inventory.toKeyCounter();
-        Map<AEKey, Long> initial = new LinkedHashMap<>();
-        for (AEKey key : keys) initial.put(key, stock.get(key));
+        if (selected.isEmpty()
+            || !orderedActivationsCovered(network, selected, firings, amount, JdkCompat.mapOf(), cancellation))
+            return null;
+        Map<AEKey, PlannerAmount> initial = new LinkedHashMap<>();
+        for (AEKey key : keys) initial.put(key, inventory.amountOf(key));
         PlannerAmount required = PlannerAmount.of(amount)
-            .add(stock.get(network.goal()));
+            .add(inventory.amountOf(network.goal()));
         var component = new CycleComponent(
             0,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listCopyOf(keys),
+            JdkCompat.listCopyOf(keys),
             selected,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf());
-        var witness = new BoundedCycleSolver()
-            .verifyFirings(
-                new CycleSolveRequest(
-                    component,
-                    required.fitsLong()
-                        ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat
-                            .mapOf(network.goal(), required.longValueExact())
-                        : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(network.goal(), required),
-                    initial,
-                    cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-                    new CycleSolveRequest.PlannerOptions()),
-                firings,
-                cancellation);
+            JdkCompat.listOf(),
+            JdkCompat.listOf(),
+            JdkCompat.listOf());
+        var witness = new BoundedCycleSolver().verifyFirings(
+            new CycleSolveRequest(
+                component,
+                JdkCompat.mapOf(network.goal(), required),
+                initial,
+                JdkCompat.setOf(),
+                JdkCompat.listOf(),
+                new CycleSolveRequest.PlannerOptions(),
+                JdkCompat.mapOf()),
+            firings,
+            cancellation);
         if (witness == null) return null;
         if (witness.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT) {
-            prefixRequired = cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapCopyOf(witness.seedShortfall());
+            prefixRequired = JdkCompat.mapCopyOf(witness.exactSeedShortfall());
             prefixExecuted = verifiedPrefixFirings(witness.executionPlan(), initial, cancellation);
             return null;
         }
         if (witness.status() != CycleSolveStatus.SUCCESS || witness.executionPlan()
             .isEmpty()) return null;
-        if (!orderedActivationsCovered(network, selected, firings, amount, witness.requiredSeed(), cancellation))
+        if (!orderedActivationsCovered(network, selected, firings, amount, witness.exactRequiredSeed(), cancellation))
             return null;
         SolveState state = new SolveState(inventory);
         state.patternTimes.putAll(firings);
         state.demand.putAll(demand);
-        for (var seed : witness.requiredSeed()
+        for (var seed : witness.exactRequiredSeed()
             .entrySet()) {
-            if (seed.getValue() > stock.get(seed.getKey())) return null;
+            if (seed.getValue()
+                .compareTo(inventory.amountOf(seed.getKey())) > 0) return null;
             state.used.add(seed.getKey(), seed.getValue());
-            if (seed.getValue() > 0) {
-                var boundary = MaterialDemand.boundary(0, seed.getKey(), PlannerAmount.of(seed.getValue()));
+            if (seed.getValue()
+                .signum() > 0) {
+                var boundary = MaterialDemand.boundary(0, seed.getKey(), seed.getValue());
                 state.provenance.register(boundary);
                 state.provenance.allocate(boundary, seed.getKey(), MaterialSource.Stock.INSTANCE, boundary.amount());
             }
@@ -578,12 +568,12 @@ public final class JointRouteOptimizer {
             0,
             ComponentPlanningResult.Type.CYCLIC,
             ComponentPlanningResult.Status.PLANNED,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(network.goal(), amount),
+            JdkCompat.mapOf(network.goal(), amount),
             firings.keySet(),
             firings.keySet(),
             CyclePlanningStatus.SOLVED,
             CycleExternalDemandStatus.SOLVED,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
             "JOINT_ORDERED",
             witness,
             CycleExecutionDisposition.ORDERED_EXECUTION,
@@ -606,35 +596,36 @@ public final class JointRouteOptimizer {
                 totalOutputs.merge(key, output.multiply(firings.get(pattern.details())), PlannerAmount::add);
             });
         }
+        Map<AEKey, Long> displayedStock = new LinkedHashMap<>();
+        initial.forEach((k, v) -> displayedStock.put(k, v.longValueSaturated()));
         var diagnostic = new CycleDiagnostic(
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listCopyOf(keys),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listCopyOf(firings.keySet()),
+            JdkCompat.listCopyOf(keys),
+            JdkCompat.listCopyOf(firings.keySet()),
             netOutputs,
             totalOutputs,
-            initial,
+            displayedStock,
             witness.executionCountKnowledge(),
             witness.status());
         return new ComponentPlanner.Outcome(
             PlanningStatus.SUCCESS,
             state,
             trace,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(diagnostic),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(result),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(0));
+            JdkCompat.listOf(diagnostic),
+            JdkCompat.listOf(result),
+            JdkCompat.listOf(0));
     }
 
     private static Map<IPatternDetails, PlannerAmount> verifiedPrefixFirings(
-        List<cn.dancingsnow.neoecoae.crafting.planner.cycle.PatternRun> runs, Map<AEKey, Long> initial,
+        List<cn.dancingsnow.neoecoae.crafting.planner.cycle.PatternRun> runs, Map<AEKey, PlannerAmount> initial,
         ECOCancellation cancellation) throws InterruptedException {
-        Map<AEKey, PlannerAmount> stock = new LinkedHashMap<>();
-        initial.forEach((key, amount) -> stock.put(key, PlannerAmount.of(amount)));
+        Map<AEKey, PlannerAmount> stock = new LinkedHashMap<>(initial);
         Map<IPatternDetails, PlannerAmount> executed = new LinkedHashMap<>();
         for (var run : runs) {
             cancellation.checkpoint();
             if (run.repetitions() != 1) break;
             var in = inputs(run.pattern());
             var out = outputs(run.pattern());
-            PlannerAmount count = PlannerAmount.of(run.count());
+            PlannerAmount count = run.plannerCount();
             for (var input : in.entrySet()) {
                 PlannerAmount available = stock.getOrDefault(input.getKey(), PlannerAmount.ZERO);
                 if (available.compareTo(input.getValue()) < 0) {
@@ -662,13 +653,13 @@ public final class JointRouteOptimizer {
                     PlannerAmount::add);
                 executed.merge(run.details(), count, PlannerAmount::add);
             }
-            if (count.compareTo(PlannerAmount.of(run.count())) < 0) break;
+            if (count.compareTo(run.plannerCount()) < 0) break;
         }
         return executed;
     }
 
     private static boolean orderedActivationsCovered(CompiledNetwork network, List<CompiledPattern> selected,
-        Map<IPatternDetails, PlannerAmount> firings, long amount, Map<AEKey, Long> stockCredits,
+        Map<IPatternDetails, PlannerAmount> firings, long amount, Map<AEKey, PlannerAmount> stockCredits,
         ECOCancellation cancellation) throws InterruptedException {
         Map<AEKey, PlannerAmount> demand = new LinkedHashMap<>();
         demand.put(network.goal(), PlannerAmount.of(amount));
@@ -677,7 +668,7 @@ public final class JointRouteOptimizer {
         stockCredits.forEach(
             (key, held) -> demand.computeIfPresent(
                 key,
-                (ignored, needed) -> needed.subtract(PlannerAmount.of(held))
+                (ignored, needed) -> needed.subtract(held)
                     .max(PlannerAmount.ZERO)));
         Set<AEKey> useful = new LinkedHashSet<>();
         useful.add(network.goal());
@@ -733,6 +724,10 @@ public final class JointRouteOptimizer {
         // Consumed-output advertised support was checked by orderedProposal. Hidden coproduct feedback
         // stays on the existing component path, whose input-slot attribution is more expressive.
         return true;
+    }
+
+    static boolean ordinaryConsumables(CompiledPattern pattern) {
+        return safe(pattern, false);
     }
 
     private static boolean safe(CompiledPattern pattern, boolean allowOrdered) {

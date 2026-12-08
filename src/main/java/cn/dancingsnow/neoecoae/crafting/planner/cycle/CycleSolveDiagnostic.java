@@ -46,6 +46,7 @@ public record CycleSolveDiagnostic(Code code, String message) {
         EMPTY_SIPHON_DEADLOCK,
         /** The SCC can fire but no firing changes the deficit; it cannot create the required output. */
         NO_PRODUCTIVE_FIRING,
+        FACTORED_STARTUP_WITNESS,
         STATE_BUDGET_EXHAUSTED,
         MEMORY_BUDGET_EXHAUSTED,
         FIRING_DEPTH_TRUNCATED,

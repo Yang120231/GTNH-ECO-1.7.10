@@ -1,5 +1,6 @@
 package cn.dancingsnow.neoecoae.crafting.planner.cycle;
 
+import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 
@@ -18,17 +19,36 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
  * can be the only materialized execution trace, retaining the exact order without allocating one object per firing.
  */
 @com.github.bsideup.jabel.Desugar
-public record PatternRun(CompiledPattern pattern, long count, int repeatWidth, long repetitions)
-    implements RepeatLayout.Run {
+public record PatternRun(CompiledPattern pattern, PlannerAmount plannerCount, int repeatWidth,
+    PlannerAmount plannerRepetitions) implements RepeatLayout.Run {
 
     public PatternRun(CompiledPattern pattern, long count) {
-        this(pattern, count, 1, 1L);
+        this(pattern, PlannerAmount.of(count), 1, PlannerAmount.ONE);
+    }
+
+    public PatternRun(CompiledPattern pattern, PlannerAmount count) {
+        this(pattern, count, 1, PlannerAmount.ONE);
+    }
+
+    public PatternRun(CompiledPattern pattern, long count, int repeatWidth, long repetitions) {
+        this(pattern, PlannerAmount.of(count), repeatWidth, PlannerAmount.of(repetitions));
+    }
+
+    /** Compatibility views; planning and execution accounting use the exact fields. */
+    public long count() {
+        return plannerCount.longValueSaturated();
+    }
+
+    @Override
+    public long repetitions() {
+        return plannerRepetitions.longValueSaturated();
     }
 
     public PatternRun {
         if (pattern == null) throw new IllegalArgumentException("A pattern run must name a pattern");
-        if (count < 0) throw new IllegalArgumentException("A pattern run count must not be negative");
-        if (repeatWidth < 1 || repetitions < 1 || repetitions == 1 && repeatWidth != 1) {
+        if (plannerCount.signum() < 0) throw new IllegalArgumentException("A pattern run count must not be negative");
+        if (repeatWidth < 1 || plannerRepetitions.signum() <= 0
+            || plannerRepetitions.equals(PlannerAmount.ONE) && repeatWidth != 1) {
             throw new IllegalArgumentException("Invalid pattern circuit repeat");
         }
     }

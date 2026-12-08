@@ -11,6 +11,7 @@ import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ExecutionCountKnowledge;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
+import cn.dancingsnow.neoecoae.platform.jdk.JdkCompat;
 
 /**
  * Complete answer of one cycle solve. Every numeric field is expressed in the SCC's own terms:
@@ -39,24 +40,35 @@ import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
  */
 @com.github.bsideup.jabel.Desugar
 public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge executionCountKnowledge,
-    Map<IPatternDetails, PlannerAmount> exactPatternTimes, Map<IPatternDetails, Long> patternTimes,
-    Map<AEKey, Long> externalDemand, Map<AEKey, Long> requiredSeed, Map<AEKey, Long> seedShortfall,
-    Map<AEKey, Long> producedOutputs, Map<AEKey, Long> deliverableOutputs, List<CycleFiring> executionWitness,
-    List<PatternRun> executionPlan, List<CycleSolveDiagnostic> diagnostics, CycleSolveMetrics metrics,
-    List<Map<AEKey, Long>> startupCandidates) {
+    Map<IPatternDetails, PlannerAmount> exactPatternTimes, Map<AEKey, PlannerAmount> exactExternalDemand,
+    Map<AEKey, PlannerAmount> exactRequiredSeed, Map<AEKey, PlannerAmount> exactSeedShortfall,
+    Map<AEKey, PlannerAmount> exactProducedOutputs, Map<AEKey, PlannerAmount> exactDeliverableOutputs,
+    List<CycleFiring> executionWitness, List<PatternRun> executionPlan, List<CycleSolveDiagnostic> diagnostics,
+    CycleSolveMetrics metrics, List<Map<AEKey, PlannerAmount>> exactStartupCandidates) {
 
     public CycleSolveResult {
         executionCountKnowledge = executionCountKnowledge == null ? ExecutionCountKnowledge.UNKNOWN
             : executionCountKnowledge;
+        exactPatternTimes = JdkCompat.mapCopyOf(exactPatternTimes);
+        exactExternalDemand = JdkCompat.mapCopyOf(exactExternalDemand);
+        exactRequiredSeed = JdkCompat.mapCopyOf(exactRequiredSeed);
+        exactSeedShortfall = JdkCompat.mapCopyOf(exactSeedShortfall);
+        exactProducedOutputs = JdkCompat.mapCopyOf(exactProducedOutputs);
+        exactDeliverableOutputs = JdkCompat.mapCopyOf(exactDeliverableOutputs);
+        executionWitness = JdkCompat.listCopyOf(executionWitness);
+        executionPlan = JdkCompat.listCopyOf(executionPlan);
+        diagnostics = JdkCompat.listCopyOf(diagnostics);
+        RepeatLayout.plannerMultipliers(executionPlan);
 
-        RepeatLayout.multipliers(executionPlan);
-
-        startupCandidates = startupCandidates == null ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf()
-            : startupCandidates;
-        if (status == CycleSolveStatus.SUCCESS && !seedShortfall.isEmpty()) {
+        exactStartupCandidates = exactStartupCandidates == null ? JdkCompat.listOf()
+            : exactStartupCandidates.stream()
+                .map(JdkCompat::mapCopyOf)
+                .collect(JdkCompat.toList());
+        if (status == CycleSolveStatus.SUCCESS && !exactSeedShortfall.isEmpty()) {
             throw new IllegalArgumentException("A successful cycle solve cannot report a seed shortfall");
         }
-        if (!executionWitness.isEmpty() && totalRunCount(executionPlan) != executionWitness.size()) {
+        if (!executionWitness.isEmpty()
+            && !totalRunCount(executionPlan).equals(PlannerAmount.of(executionWitness.size()))) {
             throw new IllegalArgumentException("A compact execution plan must account for every witness step");
         }
     }
@@ -71,30 +83,58 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
             status,
             knowledge,
             exactTimes,
-            times,
-            external,
-            seed,
-            shortfall,
-            produced,
-            delivered,
+            exactMap(external),
+            exactMap(seed),
+            exactMap(shortfall),
+            exactMap(produced),
+            exactMap(delivered),
             witness,
             plan,
             diagnostics,
             metrics,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf());
+            JdkCompat.listOf());
+    }
+
+    public CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge knowledge,
+        Map<IPatternDetails, PlannerAmount> exactTimes, Map<IPatternDetails, Long> times, Map<AEKey, Long> external,
+        Map<AEKey, Long> seed, Map<AEKey, Long> shortfall, Map<AEKey, Long> produced, Map<AEKey, Long> delivered,
+        List<CycleFiring> witness, List<PatternRun> plan, List<CycleSolveDiagnostic> diagnostics,
+        CycleSolveMetrics metrics, List<Map<AEKey, Long>> candidates) {
+        this(
+            status,
+            knowledge,
+            exactTimes,
+            exactMap(external),
+            exactMap(seed),
+            exactMap(shortfall),
+            exactMap(produced),
+            exactMap(delivered),
+            witness,
+            plan,
+            diagnostics,
+            metrics,
+            candidates.stream()
+                .map(CycleSolveResult::exactMap)
+                .collect(JdkCompat.toList()));
     }
 
     public CycleSolveResult withStartupCandidates(List<Map<AEKey, Long>> candidates) {
+        return withExactStartupCandidates(
+            candidates.stream()
+                .map(CycleSolveResult::exactMap)
+                .collect(JdkCompat.toList()));
+    }
+
+    public CycleSolveResult withExactStartupCandidates(List<Map<AEKey, PlannerAmount>> candidates) {
         return new CycleSolveResult(
             status,
             executionCountKnowledge,
             exactPatternTimes,
-            patternTimes,
-            externalDemand,
-            requiredSeed,
-            seedShortfall,
-            producedOutputs,
-            deliverableOutputs,
+            exactExternalDemand,
+            exactRequiredSeed,
+            exactSeedShortfall,
+            exactProducedOutputs,
+            exactDeliverableOutputs,
             executionWitness,
             executionPlan,
             diagnostics,
@@ -161,16 +201,14 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
         return runs;
     }
 
-    private static long totalRunCount(List<PatternRun> runs) {
-        long total = 0;
-        long[] repeats = RepeatLayout.multipliers(runs);
+    private static PlannerAmount totalRunCount(List<PatternRun> runs) {
+        PlannerAmount total = PlannerAmount.ZERO;
+        PlannerAmount[] repeats = RepeatLayout.plannerMultipliers(runs);
         for (int i = 0; i < runs.size(); i++) {
-            total = Math.addExact(
-                total,
-                Math.multiplyExact(
-                    runs.get(i)
-                        .count(),
-                    repeats[i]));
+            total = total.add(
+                runs.get(i)
+                    .plannerCount()
+                    .multiply(repeats[i]));
         }
         return total;
     }
@@ -180,24 +218,21 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
         return new CycleSolveResult(
             status,
             ExecutionCountKnowledge.UNKNOWN,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.mapOf(),
+            JdkCompat.listOf(),
+            JdkCompat.listOf(),
             diagnostics,
             metrics);
     }
 
     public static CycleSolveResult failure(CycleSolveStatus status, CycleSolveDiagnostic.Code code, String message) {
-        return failure(
-            status,
-            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(new CycleSolveDiagnostic(code, message)),
-            CycleSolveMetrics.NONE);
+        return failure(status, JdkCompat.listOf(new CycleSolveDiagnostic(code, message)), CycleSolveMetrics.NONE);
     }
 
     public static CycleSolveResult cancelled() {
@@ -217,17 +252,16 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
             status,
             executionCountKnowledge,
             exactPatternTimes,
-            patternTimes,
-            externalDemand,
-            requiredSeed,
-            seedShortfall,
-            producedOutputs,
-            deliverableOutputs,
+            exactExternalDemand,
+            exactRequiredSeed,
+            exactSeedShortfall,
+            exactProducedOutputs,
+            exactDeliverableOutputs,
             executionWitness,
             executionPlan,
             merged,
             metrics,
-            startupCandidates);
+            exactStartupCandidates);
     }
 
     /** Exact total firings in the plan; it may exceed the legacy long projection. */
@@ -254,8 +288,68 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
 
     /** Positive-only view, convenient for merging into planner reporting. */
     public Map<AEKey, Long> positiveExternalDemand() {
-        Map<AEKey, Long> result = new LinkedHashMap<>();
-        externalDemand.forEach((key, amount) -> { if (amount != null && amount > 0) result.put(key, amount); });
+        return bounded(positiveExactExternalDemand());
+    }
+
+    public Map<AEKey, PlannerAmount> positiveExactExternalDemand() {
+        Map<AEKey, PlannerAmount> result = new LinkedHashMap<>();
+        exactExternalDemand.forEach((key, amount) -> { if (amount.signum() > 0) result.put(key, amount); });
+        return result;
+    }
+
+    /** Legacy display/API projections; the solver and component planner consume the exact maps above. */
+    /** GTNH's ordered step and per-phase task vector are long-valued even for an ECO CPU. */
+    public boolean executionCountsFit() {
+        return exactPatternTimes.values()
+            .stream()
+            .allMatch(PlannerAmount::fitsLong)
+            && executionPlan.stream()
+                .allMatch(
+                    run -> run.plannerCount()
+                        .fitsLong()
+                        && run.plannerRepetitions()
+                            .fitsLong());
+    }
+
+    public Map<IPatternDetails, Long> patternTimes() {
+        return bounded(exactPatternTimes);
+    }
+
+    public Map<AEKey, Long> externalDemand() {
+        return bounded(exactExternalDemand);
+    }
+
+    public Map<AEKey, Long> requiredSeed() {
+        return bounded(exactRequiredSeed);
+    }
+
+    public Map<AEKey, Long> seedShortfall() {
+        return bounded(exactSeedShortfall);
+    }
+
+    public Map<AEKey, Long> producedOutputs() {
+        return bounded(exactProducedOutputs);
+    }
+
+    public Map<AEKey, Long> deliverableOutputs() {
+        return bounded(exactDeliverableOutputs);
+    }
+
+    public List<Map<AEKey, Long>> startupCandidates() {
+        return exactStartupCandidates.stream()
+            .map(CycleSolveResult::bounded)
+            .collect(JdkCompat.toList());
+    }
+
+    private static <K> Map<K, Long> bounded(Map<K, PlannerAmount> values) {
+        Map<K, Long> result = new LinkedHashMap<>();
+        values.forEach((key, amount) -> result.put(key, amount.longValueSaturated()));
+        return result;
+    }
+
+    private static <K> Map<K, PlannerAmount> exactMap(Map<K, Long> values) {
+        Map<K, PlannerAmount> result = new LinkedHashMap<>();
+        values.forEach((key, amount) -> result.put(key, PlannerAmount.of(amount)));
         return result;
     }
 
@@ -269,8 +363,7 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
      * Count the smallest consuming firing for each key so this remains an upper bound across mixed recipes.
      */
     public Map<AEKey, Long> seedParallelism(Map<AEKey, Long> reservations) {
-        if (status != CycleSolveStatus.SUCCESS || executionPlan.isEmpty())
-            return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf();
+        if (status != CycleSolveStatus.SUCCESS || executionPlan.isEmpty()) return JdkCompat.mapOf();
         Map<AEKey, PlannerAmount> net = new LinkedHashMap<>();
         Map<AEKey, PlannerAmount> smallestUse = new LinkedHashMap<>();
         Map<IPatternDetails, CompiledPattern> unique = new LinkedHashMap<>();
@@ -293,9 +386,9 @@ public record CycleSolveResult(CycleSolveStatus status, ExecutionCountKnowledge 
                 .forEach(output -> net.merge(output.what(), times.multiply(output.amount()), PlannerAmount::add));
         }
         Map<AEKey, Long> result = new LinkedHashMap<>();
-        requiredSeed.forEach((key, amount) -> {
+        exactRequiredSeed.forEach((key, amount) -> {
             PlannerAmount use = smallestUse.get(key);
-            if (amount > 0 && use != null
+            if (amount.signum() > 0 && use != null
                 && use.signum() > 0
                 && net.getOrDefault(key, PlannerAmount.ZERO)
                     .isZero()) {
