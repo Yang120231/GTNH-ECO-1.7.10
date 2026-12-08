@@ -118,6 +118,10 @@ public final class ECOCraftConfirmRules {
 
     /** The report's error page for a failed big-order submission (1.21 shows AE2's submit result there). */
     public static ECOCraftConfirmError submitError(@Nullable CraftingSubmitErrorCode code) {
+        return submitError(code, true);
+    }
+
+    static ECOCraftConfirmError submitError(@Nullable CraftingSubmitErrorCode code, boolean bigOrder) {
         if (code == null) return ECOCraftConfirmError.SUBMIT_FAILED;
         switch (code) {
             case CPU_BUSY:
@@ -131,7 +135,7 @@ public final class ECOCraftConfirmRules {
             case MISSING_INGREDIENT:
                 return ECOCraftConfirmError.MISSING_INGREDIENT;
             case NO_CPU_FOUND:
-                return ECOCraftConfirmError.BIG_ORDER_NO_CPU;
+                return bigOrder ? ECOCraftConfirmError.BIG_ORDER_NO_CPU : ECOCraftConfirmError.NO_CPU_ACCEPTED;
             default:
                 return ECOCraftConfirmError.SUBMIT_FAILED;
         }

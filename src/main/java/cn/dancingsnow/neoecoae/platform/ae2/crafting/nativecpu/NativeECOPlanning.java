@@ -98,9 +98,18 @@ public final class NativeECOPlanning {
     }
 
     public static ECOComputationSystemBlockEntity settings(IGrid grid, IActionSource source) {
+        return selectHost(grid, source, false);
+    }
+
+    public static @Nullable ECOComputationSystemBlockEntity fastPlannerHost(IGrid grid, IActionSource source) {
+        return selectHost(grid, source, true);
+    }
+
+    private static @Nullable ECOComputationSystemBlockEntity selectHost(IGrid grid, IActionSource source,
+        boolean fastPlannerOnly) {
         List<ECOComputationSystemBlockEntity> hosts = hosts(grid);
         hosts.removeIf(
-            host -> source != null && !host.getCluster()
+            host -> fastPlannerOnly && !host.isFastPlannerEnabled() || source != null && !host.getCluster()
                 .canBeAutoSelectedFor(source));
         if (source != null) hosts.sort(
             Comparator.comparing(
@@ -139,14 +148,12 @@ public final class NativeECOPlanning {
         var key = AEKey.fromNative(output);
         if (key == null) return null;
         var action = IActionSource.of(source);
-        var host = settings(grid, action);
-        if (host == null || !host.isFastPlannerEnabled()) return null;
+        var host = fastPlannerHost(grid, action);
+        if (host == null) return null;
         ServerTasks.assertServerThread();
         var options = ECOPlannerOptions.from(host);
-        if (NativePlannerRouting.routeToNative(grid, output, options.ignorePatternSubstitutions()))
-            return new CraftingJobV2(world, grid, source, output, CraftingMode.STANDARD, callback).schedule();
         var checks = new LinkedHashSet<>(extractionChecks);
-        Attempt attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options, action, checks);
+        Attempt attempt = startAttempt(world, grid, source, output, key, options, action, checks);
         Pending pending = new Pending(
             world,
             grid,
@@ -160,6 +167,21 @@ public final class NativeECOPlanning {
             ServerTasks.captureSession());
         PENDING.add(pending);
         return pending;
+    }
+
+    private static Attempt startAttempt(World world, IGrid grid, BaseActionSource source, IAEStack<?> output, AEKey key,
+        ECOPlannerOptions options, IActionSource action, Set<AEKey> extractionChecks) {
+        return NativePlannerRouting.routeToNative(grid, output, options.ignorePatternSubstitutions())
+            ? startNativeAttempt(world, grid, source, output)
+            : startEcoAttempt(world, grid, key, output.getStackSize(), options, action, extractionChecks);
+    }
+
+    private static Attempt startNativeAttempt(World world, IGrid grid, BaseActionSource source, IAEStack<?> output) {
+        var catalog = GridView.of(grid)
+            .captureCraftingService(world);
+        Future<ICraftingJob> fallback = new CraftingJobV2(world, grid, source, output, CraftingMode.STANDARD, null)
+            .schedule();
+        return new Attempt(null, new MECraftingInventory(), catalog, fallback, ServerThread.tick());
     }
 
     private static Attempt startEcoAttempt(World world, IGrid grid, AEKey key, long amount, ECOPlannerOptions options,
@@ -293,7 +315,7 @@ public final class NativeECOPlanning {
 
         private void retryCatalogOnServerThread() {
             catalogRetries++;
-            var host = settings(grid, action);
+            var host = fastPlannerHost(grid, action);
             if (host == null && catalogRetries < MAX_CATALOG_RETRIES) {
                 // The computation cluster may be reforming; revisit this completed attempt on a later tick.
                 attempt = new Attempt(attempt.ecoFuture, attempt.snapshot, attempt.catalog, null, ServerThread.tick());
@@ -303,29 +325,17 @@ public final class NativeECOPlanning {
         }
 
         private void restartOnServerThread(@Nullable ECOComputationSystemBlockEntity host) {
-            if (host == null || !host.isFastPlannerEnabled()) {
-                scheduleNativeFallback();
-                return;
-            }
-            var options = ECOPlannerOptions.from(host);
-            if (NativePlannerRouting.routeToNative(grid, output, options.ignorePatternSubstitutions())) {
-                scheduleNativeFallback();
-            } else {
-                attempt.cancel(true);
-                attempt = startEcoAttempt(world, grid, key, output.getStackSize(), options, action, extractionChecks);
-            }
-        }
-
-        private void scheduleNativeFallback() {
             attempt.cancel(true);
-            Future<ICraftingJob> fallback = new CraftingJobV2(
-                world,
-                grid,
-                actionSource,
-                output,
-                CraftingMode.STANDARD,
-                null).schedule();
-            attempt = new Attempt(null, attempt.snapshot, attempt.catalog, fallback, ServerThread.tick());
+            attempt = host == null ? startNativeAttempt(world, grid, actionSource, output)
+                : startAttempt(
+                    world,
+                    grid,
+                    actionSource,
+                    output,
+                    key,
+                    ECOPlannerOptions.from(host),
+                    action,
+                    extractionChecks);
         }
 
         private boolean publishIfReady() {
@@ -420,7 +430,7 @@ public final class NativeECOPlanning {
             extractionChecks.addAll(shortfall.keySet());
             if (stockReplans < MAX_STOCK_REPLANS) {
                 stockReplans++;
-                restartOnServerThread(settings(grid, action));
+                restartOnServerThread(fastPlannerHost(grid, action));
             } else {
                 result.complete(failedJob("Required stock is still unavailable after automatic replanning", shortfall));
             }

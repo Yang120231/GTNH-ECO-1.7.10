@@ -33,6 +33,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeCpuTargets;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpuSelection;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCraftingJob;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOPlanning;
+import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 
 /** Include live ECO CPU identities in the exact set used for scheduling, link recovery and output routing. */
@@ -161,6 +162,7 @@ public abstract class CraftingCpuPublicationMixin implements ECOCraftingOutputRo
                 appeng.api.config.CraftingMode.class, appeng.api.networking.crafting.ICraftingCallback.class }),
         at = @At("HEAD"),
         cancellable = true,
+        order = 1100,
         require = 0)
     private void neoecoae$plan(net.minecraft.world.World world, IGrid requestedGrid,
         appeng.api.networking.security.BaseActionSource source, appeng.api.storage.data.IAEStack<?> output,
@@ -180,6 +182,7 @@ public abstract class CraftingCpuPublicationMixin implements ECOCraftingOutputRo
                 appeng.api.networking.crafting.ICraftingCallback.class }),
         at = @At("HEAD"),
         cancellable = true,
+        order = 1100,
         require = 0)
     private void neoecoae$planWithLiteMode(net.minecraft.world.World world, IGrid requestedGrid,
         appeng.api.networking.security.BaseActionSource source, appeng.api.storage.data.IAEStack<?> output,
@@ -207,8 +210,17 @@ public abstract class CraftingCpuPublicationMixin implements ECOCraftingOutputRo
         appeng.api.networking.crafting.ICraftingRequester requester, appeng.api.networking.crafting.ICraftingCPU target,
         boolean prioritizePower, appeng.api.networking.security.BaseActionSource source, boolean follow,
         org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<appeng.api.networking.crafting.ICraftingLink> cir) {
-        if (!(job instanceof NativeECOCraftingJob)) return;
-        NativeECOCraftingJob ecoJob = (NativeECOCraftingJob) job;
+        if (!(job instanceof NativeECOCraftingJob ecoJob)) {
+            if (job != null && !job.isSimulation()
+                && target == null
+                && NativeECOPlanning.fastPlannerHost(grid, IActionSource.of(source)) != null) {
+                var ecoCpu = NativeECOCpuSelection
+                    .preferredEcoCpu(craftingCPUClusters, grid, job, source, prioritizePower);
+                if (ecoCpu != null) cir
+                    .setReturnValue(NativeECOCpuSelection.submitSelected(ecoCpu, grid, job, source, requester, follow));
+            }
+            return;
+        }
         // A native-safe plan explicitly sent to a native AE2 CPU runs through AE2's own path unchanged.
         if (!job.isSimulation() && NativeECOCpuSelection.deferToNative(ecoJob, target, grid)) return;
         cir.setReturnValue(

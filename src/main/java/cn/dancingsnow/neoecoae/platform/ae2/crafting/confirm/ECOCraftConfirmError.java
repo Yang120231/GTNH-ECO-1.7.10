@@ -30,7 +30,8 @@ public enum ECOCraftConfirmError {
     /** The displayed plan was replaced since it was reviewed; the new plan must be confirmed first. */
     PLAN_CHANGED("gui.neoecoae.crafting_report.error.plan_changed"),
     /** The bounded confirmation retries were exhausted; the player can request a fresh calculation. */
-    STOCK_UNSTABLE("gui.neoecoae.crafting_report.error.stock_unstable");
+    STOCK_UNSTABLE("gui.neoecoae.crafting_report.error.stock_unstable"),
+    CPU_INCOMPATIBLE("gui.neoecoae.crafting_report.error.cpu_incompatible");
 
     private final String translationKey;
 

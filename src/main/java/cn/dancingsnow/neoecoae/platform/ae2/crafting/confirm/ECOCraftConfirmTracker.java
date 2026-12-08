@@ -42,6 +42,7 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingSubmitErrorCode;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingPlan;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpu;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpuSelection;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCraftingJob;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOPlanning;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
@@ -145,7 +146,7 @@ public final class ECOCraftConfirmTracker {
         if (tracked.session.isEco()) return true;
         var host = planningHost(tracked.container);
         // The ECO page also shows native plans when the fast planner routed a request back to AE2.
-        if (!ecoPlanned && (host == null || !host.isFastPlannerEnabled())) return false;
+        if (!ecoPlanned && host == null) return false;
         tracked.options = host == null ? null : ECOPlannerOptions.from(host);
         tracked.session.begin(host != null && host.isCyclePlanningEnabled());
         return true;
@@ -168,7 +169,8 @@ public final class ECOCraftConfirmTracker {
         if (result != null && result != tracked.cpuCheckedResult) {
             // AE2 selects a CPU by default; one that cannot take this plan would reject every start, so drop it once.
             tracked.cpuCheckedResult = result;
-            if (nativeIncompatible(selectedCpu(container), result)) container.cpuTable.selectCPU(-1);
+            var selected = selectedCpu(container);
+            if (selected != null && !result.supportsCPUCluster(selected)) container.cpuTable.selectCPU(-1);
         }
         session.setCpuTier(selectedCpuTier(container));
         session.setBigOrderCpu(
@@ -198,14 +200,33 @@ public final class ECOCraftConfirmTracker {
         }
     }
 
-    /**
-     * Whether a CPU can take this job without ECO and AE2 disagreeing: an ECO-only plan never fits a plain AE2 CPU,
-     * and a native ECO job the CPU refuses on its own terms.
-     */
-    public static boolean nativeIncompatible(@Nullable ICraftingCPU cpu, @Nullable ICraftingJob job) {
-        return cpu instanceof CraftingCPUCluster && !(cpu instanceof NativeECOCpu)
-            && job instanceof NativeECOCraftingJob eco
-            && !eco.supportsNativeCpus();
+    public static boolean managesCpuSelection(ContainerCraftConfirm container) {
+        var access = (ContainerCraftConfirmAccessor) container;
+        return access.neoecoae$getResult() instanceof NativeECOCraftingJob
+            || NativeECOPlanning.isEcoPlanning(access.neoecoae$getJob())
+            || planningHost(container) != null;
+    }
+
+    public static void selectDefaultCpu(ContainerCraftConfirm container) {
+        var job = ((ContainerCraftConfirmAccessor) container).neoecoae$getResult();
+        IGrid grid = container.getGrid();
+        if (job == null || grid == null) return;
+        var statuses = container.cpuTable.getCPUs();
+        var ecoCpu = NativeECOCpuSelection.preferredEcoCpu(
+            grid.<ICraftingGrid>getCache(ICraftingGrid.class)
+                .getCpus(),
+            grid,
+            job,
+            actionSource(container),
+            true);
+        for (var status : statuses) {
+            if (ecoCpu != null && status.getServerCluster() == ecoCpu) {
+                container.cpuTable.selectCPU(status.getSerial());
+                return;
+            }
+        }
+        var selected = container.cpuTable.getSelectedCPU();
+        if (selected != null && !container.cpuMatches(selected)) container.cpuTable.selectCPU(-1);
     }
 
     /**
@@ -228,14 +249,18 @@ public final class ECOCraftConfirmTracker {
         ICraftingCPU selected = selectedCpu(container);
         // An ECO CPU never merges an ECO plan: it either starts a new thread or rejects the start.
         if (!(selected instanceof CraftingCPUCluster c) || c instanceof NativeECOCpu) return false;
-        if (result instanceof NativeECOCraftingJob eco && !eco.supportsNativeCpus()) return false;
+        return result.supportsCPUCluster(c) && canMergeNativeCpu(c, result);
+    }
+
+    private static boolean canMergeNativeCpu(CraftingCPUCluster c, ICraftingJob result) {
         return c.isActive() && c.isBusy()
             && c.isCraftingLinkStandalone()
             && c.getFinalMultiOutput() != null
             && result.getOutput() != null
             && result.getOutput()
                 .isSameType((Object) c.getFinalMultiOutput())
-            && c.getAvailableStorage() >= c.getUsedStorage() + result.getByteTotal();
+            && c.getAvailableStorage() >= c.getUsedStorage()
+            && c.getAvailableStorage() - c.getUsedStorage() >= result.getByteTotal();
     }
 
     /**
@@ -295,8 +320,9 @@ public final class ECOCraftConfirmTracker {
     /** Handle AE2's unversioned start for standard ECO plans. Manual starts must come from the versioned report. */
     public static boolean handleNativeStart(ContainerCraftConfirm container, boolean follow) {
         var access = (ContainerCraftConfirmAccessor) container;
-        if (!(access.neoecoae$getResult() instanceof NativeECOCraftingJob job)
-            || job.getCraftingMode() != CraftingMode.STANDARD
+        ICraftingJob job = access.neoecoae$getResult();
+        if (job == null || job.getCraftingMode() != CraftingMode.STANDARD
+            || !managesCpuSelection(container)
             || !(container.getPlayerInv().player instanceof EntityPlayerMP player)) return false;
         // A late click from AE2's old screen has no report version. Only the server-armed gesture can bypass review.
         var completed = access.neoecoae$getJob();
@@ -310,7 +336,8 @@ public final class ECOCraftConfirmTracker {
         try {
             begin(tracked, true);
             exportPlanIfArmed(player, tracked, job);
-            tracked.session.display(ECOCraftConfirmReports.resolve(job.sourcePlan()));
+            if (job instanceof NativeECOCraftingJob eco)
+                tracked.session.display(ECOCraftConfirmReports.resolve(eco.sourcePlan()));
             // No report was confirmed: don't build or send the material table just to close it on success.
             submit(player, tracked, job, false, follow, follow ? Replan.AUTO_FOLLOW : Replan.AUTO_START);
         } catch (RuntimeException | LinkageError failure) {
@@ -354,7 +381,7 @@ public final class ECOCraftConfirmTracker {
         NativeECOCraftingJob job = result instanceof NativeECOCraftingJob eco ? eco : null;
         IGrid grid = container.getGrid();
         if (grid == null) {
-            reject(player, tracked, ECOCraftConfirmError.NO_CPU_ACCEPTED, "");
+            reject(player, tracked, ECOCraftConfirmError.CPU_OFFLINE, "");
             return;
         }
         if (!canCraft(player, container, grid)) {
@@ -392,21 +419,78 @@ public final class ECOCraftConfirmTracker {
                 }
                 submitted = new NativeForcedCraftingJob(result);
             }
-            ConfirmSubmitSource confirmation = checkStock && source instanceof PlayerSource actor
-                ? new ConfirmSubmitSource(actor, job.sourcePlan())
+            ConfirmSubmitSource confirmation = source instanceof PlayerSource actor
+                ? new ConfirmSubmitSource(
+                    actor,
+                    submitted instanceof NativeECOCraftingJob eco ? eco.sourcePlan() : null)
                 : null;
             ICraftingGrid crafting = grid.getCache(ICraftingGrid.class);
             ICraftingCPU target = selectedCpu(container);
-            if (nativeIncompatible(target, submitted)) {
-                target = null;
+            var published = crafting.getCpus();
+            if (confirmation != null && confirmation.tracing()) {
+                confirmation.trace(
+                    "begin",
+                    "window=" + container.windowId
+                        + " report="
+                        + session.state().reportVersion
+                        + " job="
+                        + submitted.getClass()
+                            .getName()
+                        + " mode="
+                        + submitted.getCraftingMode()
+                        + " output="
+                        + submitted.getOutput()
+                        + " bytes="
+                        + submitted.getByteTotal()
+                        + " selected="
+                        + container.cpuTable.selectedCpuSerial
+                        + " published="
+                        + published.size());
+                for (var candidate : published) {
+                    var error = selectedCpuError(candidate, submitted, source, published);
+                    confirmation.trace(
+                        "candidate",
+                        candidate.getClass()
+                            .getName() + "@"
+                            + Integer.toHexString(System.identityHashCode(candidate))
+                            + " busy="
+                            + candidate.isBusy()
+                            + " acceptsJob="
+                            + submitted.supportsCPUCluster(candidate)
+                            + " bytes="
+                            + candidate.getAvailableStorage()
+                            + (candidate instanceof NativeECOCpu eco ? " free=" + eco.runtime()
+                                .submissionStorage()
+                                + " hasFreeThread="
+                                + eco.runtime()
+                                    .hasFreeThread()
+                                : "")
+                            + " rejection="
+                            + error);
+                }
+            }
+            if (target != null) {
+                ECOCraftConfirmError error = selectedCpuError(target, submitted, source, published);
+                if (error != null) {
+                    if (confirmation != null) confirmation.trace("selected-rejected", error);
+                    reject(player, tracked, error, "");
+                    return;
+                }
             }
             ICraftingLink link = crafting
                 .submitJob(submitted, null, target, true, confirmation == null ? source : confirmation, follow);
             var receipt = confirmation == null ? null : confirmation.receipt;
+            if (confirmation != null && confirmation.tracing())
+                confirmation.trace("result", "link=" + (link != null) + " receipt=" + receipt);
             if (link == null && (receipt == null || !receipt.successful())) {
                 if (receipt != null && receipt.errorCode() == CraftingSubmitErrorCode.MISSING_INGREDIENT) {
                     var missing = receipt.missingIngredient();
-                    if (missing == null) reject(player, tracked, ECOCraftConfirmError.MISSING_INGREDIENT, "");
+                    if (missing == null || !checkStock) reject(
+                        player,
+                        tracked,
+                        ECOCraftConfirmError.MISSING_INGREDIENT,
+                        "",
+                        missing == null ? Collections.emptyList() : Collections.singletonList(missing));
                     else stockChanged(
                         player,
                         tracked,
@@ -426,7 +510,12 @@ public final class ECOCraftConfirmTracker {
                         return;
                     }
                 }
-                reject(player, tracked, ECOCraftConfirmError.NO_CPU_ACCEPTED, "");
+                reject(
+                    player,
+                    tracked,
+                    receipt == null ? ECOCraftConfirmError.NO_CPU_ACCEPTED
+                        : ECOCraftConfirmRules.submitError(receipt.errorCode(), false),
+                    "");
                 return;
             }
         } catch (RuntimeException | LinkageError failure) {
@@ -435,6 +524,24 @@ public final class ECOCraftConfirmTracker {
         }
         pushCraftedItemToPins(container);
         container.switchToOriginalGUI();
+    }
+
+    private static @Nullable ECOCraftConfirmError selectedCpuError(ICraftingCPU target, ICraftingJob job,
+        BaseActionSource source, Set<ICraftingCPU> published) {
+        if (!published.contains(target)) return ECOCraftConfirmError.CPU_OFFLINE;
+        if (!(target instanceof CraftingCPUCluster cluster) || !NativeECOCpuSelection.allows(cluster, source)
+            || !job.supportsCPUCluster(target)) return ECOCraftConfirmError.CPU_INCOMPATIBLE;
+        if (!cluster.isActive()) return ECOCraftConfirmError.CPU_OFFLINE;
+        if (target instanceof NativeECOCpu eco) {
+            if (!eco.canMergeNativeJob(job) && !eco.runtime()
+                .hasFreeThread()) return ECOCraftConfirmError.CPU_BUSY;
+            if (eco.runtime()
+                .submissionStorage() < job.getByteTotal()) return ECOCraftConfirmError.CPU_TOO_SMALL;
+        } else {
+            if (cluster.getAvailableStorage() < job.getByteTotal()) return ECOCraftConfirmError.CPU_TOO_SMALL;
+            if (cluster.isBusy() && !canMergeNativeCpu(cluster, job)) return ECOCraftConfirmError.CPU_BUSY;
+        }
+        return null;
     }
 
     /**
@@ -687,7 +794,7 @@ public final class ECOCraftConfirmTracker {
     private static @Nullable ECOComputationSystemBlockEntity planningHost(ContainerCraftConfirm container) {
         IGrid grid = container.getGrid();
         if (grid == null) return null;
-        return NativeECOPlanning.settings(grid, IActionSource.of(actionSource(container)));
+        return NativeECOPlanning.fastPlannerHost(grid, IActionSource.of(actionSource(container)));
     }
 
     /** The CPU chosen in the confirmation's CPU list, or {@code null} for automatic selection. */

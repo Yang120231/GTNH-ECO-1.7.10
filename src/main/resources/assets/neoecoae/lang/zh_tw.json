@@ -758,6 +758,7 @@
   "gui.neoecoae.crafting_report.error.big_order_no_cpu": "沒有空閒且線上的 ECO 合成 CPU 可以接收此訂單",
   "gui.neoecoae.crafting_report.error.cpu_busy": "ECO 合成 CPU 正在執行其他任務",
   "gui.neoecoae.crafting_report.error.cpu_offline": "網路或 ECO 合成 CPU 已離線",
+  "gui.neoecoae.crafting_report.error.cpu_incompatible": "所選合成 CPU 不支援此任務或不接受該請求來源",
   "gui.neoecoae.crafting_report.error.cpu_too_small": "ECO 合成 CPU 的儲存空間不足",
   "gui.neoecoae.crafting_report.error.force_rejected": "強制開始只適用於缺少材料且不含迴圈的計劃",
   "gui.neoecoae.crafting_report.error.incomplete_plan": "計劃不完整；按住 Shift 可強制開始",

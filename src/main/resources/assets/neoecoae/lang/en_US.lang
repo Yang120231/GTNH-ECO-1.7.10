@@ -519,6 +519,7 @@ gui.neoecoae.crafting_report.error.back=Back
 gui.neoecoae.crafting_report.error.big_order_no_cpu=No idle, online ECO crafting CPU can take this order
 gui.neoecoae.crafting_report.error.cpu_busy=The ECO crafting CPU is already running a job
 gui.neoecoae.crafting_report.error.cpu_offline=The network or the ECO crafting CPU is offline
+gui.neoecoae.crafting_report.error.cpu_incompatible=The selected crafting CPU does not support this job or accept this requester
 gui.neoecoae.crafting_report.error.cpu_too_small=The ECO crafting CPU does not have enough storage
 gui.neoecoae.crafting_report.error.force_rejected=Force Start only applies to plans without cycles that are short of materials
 gui.neoecoae.crafting_report.error.incomplete_plan=This plan is incomplete; hold Shift to force start it
