@@ -425,12 +425,25 @@ final class ECOCraftingOutputDelivery {
         if (!finalOutputClaim) {
             return new OutputRoute(0L, 0L, amount);
         }
+        return routeFinalOutput(current, actualKey, amount, mode);
+    }
 
-        boolean standalone = current.link.isStandalone();
-        long inserted = sendFinalOutput(current, actualKey, amount, mode, standalone);
-        if (inserted == ECOTransferQuarantine.UNKNOWN) return null;
-        return standalone ? new OutputRoute(0L, inserted, amount - inserted)
-            : new OutputRoute(inserted, 0L, amount - inserted);
+    /**
+     * Like GTNH's {@code CraftingCPUCluster#injectItems}, the requester takes what it can and its leftover falls
+     * through to network storage, so a small requester buffer (e.g. an OC interface's fluid tank) cannot stall the job.
+     */
+    private @Nullable OutputRoute routeFinalOutput(ExecutingCraftingJob current, AEKey key, long amount,
+        Actionable mode) {
+        if (current.link.isStandalone()) {
+            long stored = sendFinalOutput(current, key, amount, mode, true);
+            if (stored == ECOTransferQuarantine.UNKNOWN) return null;
+            return new OutputRoute(0L, stored, amount - stored);
+        }
+        long requested = sendFinalOutput(current, key, amount, mode, false);
+        if (requested == ECOTransferQuarantine.UNKNOWN) return null;
+        long stored = requested < amount ? sendFinalOutput(current, key, amount - requested, mode, true) : 0L;
+        if (stored == ECOTransferQuarantine.UNKNOWN) return null;
+        return new OutputRoute(requested, stored, amount - requested - stored);
     }
 
     /** Retries dynamic final keys that could not be delivered during their original claim. */
@@ -469,8 +482,10 @@ final class ECOCraftingOutputDelivery {
     }
 
     private long deliverFinalOutputToDestination(ExecutingCraftingJob current, AEKey key, long amount) {
-        long accepted = sendFinalOutput(current, key, amount, Actionable.MODULATE, current.link.isStandalone());
-        if (accepted >= 0L && accepted < amount) {
+        OutputRoute route = routeFinalOutput(current, key, amount, Actionable.MODULATE);
+        if (route == null) return ECOTransferQuarantine.UNKNOWN;
+        long accepted = route.deliveredAmount();
+        if (accepted < amount) {
             blockedDeliveryJob = current;
             blockedFinalOutputs.set(key, amount - accepted);
         }
