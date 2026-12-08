@@ -54,7 +54,7 @@ final class ECOCraftingProviderDispatcher {
 
     /**
      * Smart doubling off: ordinary dispatch is capped at the host's actual parallelism (at most 16,384).
-     * Every native medium follows the same limit; successful probes never grant a permanent capacity exemption.
+     * Counted virtual circuits do not go through physical-machine dispatch or its copy limit.
      */
     long dispatchLimit() {
         if (owner == null || owner.cpu == null) return Long.MAX_VALUE;
@@ -91,15 +91,40 @@ final class ECOCraftingProviderDispatcher {
         ECOCraftingDispatchBudget budget, IEnergyGrid energyService, Consumer<ICraftingProvider> markProviderAttempt,
         ECOCraftingNormalPush normalPush) {
         Iterator<ICraftingProvider> providers = traversal;
-        if (processing.isInstantCircuitRequest(originalRequest)) {
+        if (processing.isCircuitRequest(originalRequest)) {
+            var counted = new ArrayList<NativeCraftingProvider>();
             var fallback = new ArrayList<ICraftingProvider>();
+            boolean dependency = originalRequest.job().finalOutput != null && !originalRequest.outputs()
+                .iterator()
+                .next()
+                .getKey()
+                .matches(originalRequest.job().finalOutput);
             while (providers.hasNext()) {
                 var provider = providers.next();
-                long accepted = processing
-                    .tryInstantCircuitDispatch(originalRequest, provider, energyService, markProviderAttempt);
+                if (dependency) {
+                    long accepted = processing
+                        .tryInstantCircuitDispatch(originalRequest, provider, energyService, markProviderAttempt);
+                    if (accepted > 0) return Result.accepted(accepted, true);
+                    if (originalRequest.job().suspended) return Result.none();
+                }
+                if (provider instanceof NativeCraftingProvider nativeProvider
+                    && nativeProvider.supportsCircuitBatch(originalRequest.pattern())) counted.add(nativeProvider);
+                else fallback.add(provider);
+            }
+            // Give an upgraded provider first chance at dependency circuits. Otherwise ask the real provider for
+            // the whole count before applying physical-machine copy limits or sharing it among probe targets.
+            for (var provider : counted) {
+                if (budget.remainingScaled() <= 0 || !budget.canStartSubmission()) break;
+                if (owner.getJob() != originalRequest.job() || originalRequest.job().suspended) return Result.none();
+                var live = withAllowedCrafts(
+                    originalRequest,
+                    Math.min(originalRequest.allowedCrafts(), liveTaskRemaining(originalRequest)));
+                long accepted = processing.dispatchCircuitBatch(live, provider, energyService, () -> {
+                    budget.recordScaledProbe();
+                    markProviderAttempt.accept(provider);
+                });
                 if (accepted > 0) return Result.accepted(accepted, true);
                 if (originalRequest.job().suspended) return Result.none();
-                fallback.add(provider);
             }
             providers = fallback.iterator();
         }

@@ -4,16 +4,20 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.function.Predicate;
 
+import net.minecraft.inventory.InventoryCrafting;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraftforge.common.util.ForgeDirection;
 
 import appeng.api.networking.crafting.ICraftingMedium;
 import appeng.api.networking.crafting.ICraftingPatternDetails;
 import appeng.api.parts.IPartHost;
+import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.NativePatternDetails;
 import cn.dancingsnow.neoecoae.platform.gt.NativeGregTech;
 
 /**
- * Optional native contracts (instant circuits, single-copy targets); no Programmable Hatches classes are linked when
+ * Optional native contracts (counted and instant circuits, single-copy targets); no Programmable Hatches classes are
+ * linked when
  * the mod is absent.
  */
 public final class ProgrammableHatchCrafting {
@@ -28,9 +32,21 @@ public final class ProgrammableHatchCrafting {
 
         @Override
         protected DispatchAccess computeValue(Class<?> type) {
+            boolean small = isType(type, SMALL_CIRCUIT);
+            boolean large = isType(type, LARGE_CIRCUIT);
             return new DispatchAccess(
                 hasInterface(type, INSTANT) ? method(type, "complete", void.class) : null,
-                isType(type, LARGE_CIRCUIT) ? method(type, "instant", boolean.class) : null);
+                large ? method(type, "instant", boolean.class) : null,
+                small || large
+                    ? method(
+                        type,
+                        "pushPatternMulti",
+                        int[].class,
+                        ICraftingPatternDetails.class,
+                        InventoryCrafting.class,
+                        int.class)
+                    : null,
+                small);
         }
     };
     private static final ClassValue<MultiplierFields> MULTIPLIERS = new ClassValue<>() {
@@ -54,6 +70,33 @@ public final class ProgrammableHatchCrafting {
 
     public static boolean isCircuitPattern(ICraftingPatternDetails pattern) {
         return isType(pattern.getClass(), CIRCUIT_PATTERN);
+    }
+
+    /** Only the circuit providers count empty-table crafts. Other empty-input patterns are not scalable. */
+    public static boolean supportsCircuitBatch(ICraftingMedium medium, NativePatternDetails published) {
+        if (!isCircuitPattern(published.nativeDetails())) return false;
+        var access = DISPATCH.get(medium.getClass());
+        var outputs = published.getOutputs();
+        // T0/T1 set the emitted stack size to the copy count; the large provider multiplies its output size.
+        return access.batch() != null && published.getInputs().length == 0
+            && outputs.size() == 1
+            && (!access.small() || outputs.get(0)
+                .amount() == 1L);
+    }
+
+    public static int pushCircuitBatch(ICraftingMedium medium, ICraftingPatternDetails pattern, InventoryCrafting table,
+        int offered) {
+        try {
+            int[] receipt = (int[]) DISPATCH.get(medium.getClass())
+                .batch()
+                .invoke(medium, pattern, table, offered);
+            if (receipt != null && (receipt.length == 1 || receipt.length == 2 && receipt[0] == receipt[1])
+                && receipt[0] >= 0
+                && receipt[0] <= offered) return receipt[0];
+            throw new ECOIndeterminateBatchException("Invalid programming circuit batch receipt", null);
+        } catch (ReflectiveOperationException failure) {
+            throw new ECOIndeterminateBatchException("Programming circuit batch ownership is uncertain", failure);
+        }
     }
 
     public static boolean canDeliverCircuitInstantly(ICraftingMedium medium, ICraftingPatternDetails pattern) {
@@ -138,5 +181,5 @@ public final class ProgrammableHatchCrafting {
     private record MultiplierFields(Field pattern, Field multiplier) {}
 
     @com.github.bsideup.jabel.Desugar
-    private record DispatchAccess(Method complete, Method instant) {}
+    private record DispatchAccess(Method complete, Method instant, Method batch, boolean small) {}
 }

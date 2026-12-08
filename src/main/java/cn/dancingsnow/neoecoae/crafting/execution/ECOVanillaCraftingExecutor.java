@@ -15,6 +15,8 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 
+import org.jetbrains.annotations.Nullable;
+
 import appeng.api.AEApi;
 import appeng.api.config.Actionable;
 import appeng.api.config.FuzzyMode;
@@ -271,17 +273,18 @@ final class ECOVanillaCraftingExecutor {
                     var published = rebound.getOrDefault(medium, (NativePatternDetails) pattern);
                     var liveDetails = published.nativeDetails();
                     // A final push to a fake-crafting interface must stay native so the card is honoured.
-                    if (craftingInventory == null && progress.value > 1
+                    boolean batchCandidate = craftingInventory == null && progress.value > 1
                         && !job.vanillaFakeCrafting
-                        && !(traits.isFakeCraftingMode(medium) && isFinalPattern(job, details))
-                        && ECONativeBatchDispatch.canBatch(medium, published)) {
-                        // Learned per medium and published pattern, shared with ECO-planned jobs and kept across jobs.
-                        var ramp = ECONativeBatchDispatch.ramp(medium, liveDetails);
+                        && !(traits.isFakeCraftingMode(medium) && isFinalPattern(job, details));
+                    boolean countedCircuit = batchCandidate
+                        && ProgrammableHatchCrafting.supportsCircuitBatch(medium, published);
+                    if (countedCircuit || batchCandidate && ECONativeBatchDispatch.canBatch(medium, published)) {
+                        var ramp = countedCircuit ? null : ECONativeBatchDispatch.ramp(medium, liveDetails);
                         long tick = cn.dancingsnow.neoecoae.platform.minecraft.TickClock.currentTick();
                         long accepted = tryBatchPush(job, published, medium, ramp, tick, progress.value, eg, cc, world);
                         if (job.suspended) return;
-                        if (accepted == 0 && !ramp.canFallback(tick)) {
-                            // Occupied, or already refused one copy this tick: retried next tick.
+                        if (accepted == 0 && (ramp == null || !ramp.canFallback(tick))) {
+                            // A counted refusal or an occupied physical medium must not be retried with a single.
                             sr = medium.getScheduledReason();
                             continue;
                         }
@@ -491,12 +494,13 @@ final class ECOVanillaCraftingExecutor {
     /**
      * One visit of the shared adaptive ramp (the same {@link ECONativeBatchDispatch} ECO-planned jobs use): a fully
      * taken push doubles, a refused one halves, an occupied target waits a tick. The whole visit costs one native
-     * operation, like one native push. Returns the copies the medium now owns.
+     * operation, like one native push. A null ramp selects a single counted circuit submission instead.
+     * Returns the copies the medium now owns.
      */
     private long tryBatchPush(ExecutingCraftingJob job, NativePatternDetails pattern, ICraftingMedium medium,
-        ECONativeBatchDispatch.Ramp ramp, long tick, long crafts, IEnergyGrid service, CraftingGridCache cache,
-        World world) {
-        if (ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(medium)) == 0L) return 0;
+        @Nullable ECONativeBatchDispatch.Ramp ramp, long tick, long crafts, IEnergyGrid service,
+        CraftingGridCache cache, World world) {
+        if (ramp != null && ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(medium)) == 0L) return 0;
         var details = pattern.nativeDetails();
         var inputs = new ArrayList<KeyCounter>();
         if (!NativePatternDetails.mightHaveEmptyInputs(details)) {
@@ -525,10 +529,12 @@ final class ECOVanillaCraftingExecutor {
             host.getInventory(),
             world);
         var provider = new NativeCraftingProvider(medium, java.util.Collections.singletonList(pattern));
-        var planning = ECOBatchDispatchPlanning.prepare(request, provider);
-        double onePower = mediumPower(medium, CraftingCpuHelper.calculatePatternPower(perCopy));
-        long transportLimit = ECONativeBatchDispatch.copyLimit(perCopy);
         try {
+            if (ramp == null)
+                return ECOProcessingPatternDispatcher.submitCircuitBatch(request, provider, service, energy, () -> {});
+            var planning = ECOBatchDispatchPlanning.prepare(request, provider);
+            double onePower = mediumPower(medium, CraftingCpuHelper.calculatePatternPower(perCopy));
+            long transportLimit = ECONativeBatchDispatch.copyLimit(perCopy);
             while (ramp.owned() < crafts && !medium.isBusy()) {
                 long maxOffer = Math.min(ramp.offer(crafts - ramp.owned()), transportLimit);
                 var plan = planning.plan(maxOffer, crafts - ramp.owned(), onePower, service, ECOBatchMode.LINEAR);

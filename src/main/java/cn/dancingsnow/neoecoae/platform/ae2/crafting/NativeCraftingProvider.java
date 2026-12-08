@@ -159,6 +159,18 @@ public final class NativeCraftingProvider implements ICraftingProvider, NativePr
             && ProgrammableHatchCrafting.canDeliverCircuitInstantly(medium, nativePatternFor(pattern).nativeDetails());
     }
 
+    public boolean supportsCircuitBatch(IPatternDetails pattern) {
+        return pattern instanceof NativePatternDetails
+            && ProgrammableHatchCrafting.supportsCircuitBatch(medium, nativePatternFor(pattern));
+    }
+
+    public int pushCircuitBatch(IPatternDetails pattern, KeyCounter[] inputs, int copies) {
+        var published = nativePatternFor(pattern);
+        var table = ECONativeBatchDispatch.processingTable(published, inputs, 1);
+        return table == null ? 0
+            : ProgrammableHatchCrafting.pushCircuitBatch(medium, published.nativeDetails(), table, copies);
+    }
+
     public NativePatternDetails nativePatternFor(IPatternDetails pattern) {
         return publishedPattern != null ? publishedPattern : (NativePatternDetails) pattern;
     }
