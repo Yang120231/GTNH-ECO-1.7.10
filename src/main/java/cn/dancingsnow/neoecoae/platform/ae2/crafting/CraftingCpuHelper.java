@@ -61,6 +61,16 @@ public class CraftingCpuHelper {
                     if (inserted < 0 || inserted > retained.getLongValue())
                         throw new IllegalStateException("Invalid initial rollback insertion");
                     cpuInventory.extract(retained.getKey(), inserted, Actionable.MODULATE);
+                    if (source
+                        .nativeSource() instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.confirm.ConfirmSubmitSource confirmation
+                        && confirmation.tracing())
+                        confirmation.trace(
+                            "rollback",
+                            "key=" + retained.getKey()
+                                + " returned="
+                                + inserted
+                                + " retained="
+                                + (retained.getLongValue() - inserted));
                 }
                 return new cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack(key, wanted - extracted);
             }

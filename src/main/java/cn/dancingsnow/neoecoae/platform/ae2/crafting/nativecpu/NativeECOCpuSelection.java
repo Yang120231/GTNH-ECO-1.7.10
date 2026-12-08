@@ -12,6 +12,7 @@ import org.jetbrains.annotations.Nullable;
 import appeng.api.config.CraftingAllow;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.ICraftingCPU;
+import appeng.api.networking.crafting.ICraftingJob;
 import appeng.api.networking.crafting.ICraftingLink;
 import appeng.api.networking.crafting.ICraftingRequester;
 import appeng.api.networking.security.BaseActionSource;
@@ -59,6 +60,47 @@ public final class NativeECOCpuSelection {
             && job.belongsToGrid(grid);
     }
 
+    public static boolean canStartNewThread(NativeECOCpu cpu, IGrid grid, ICraftingJob job, BaseActionSource source) {
+        return cpu.getGrid() == grid && cpu.isActive()
+            && allows(cpu, source)
+            && job.supportsCPUCluster(cpu)
+            && cpu.runtime()
+                .hasFreeThread()
+            && cpu.runtime()
+                .submissionStorage() >= job.getByteTotal();
+    }
+
+    public static @Nullable NativeECOCpu preferredEcoCpu(Iterable<? extends ICraftingCPU> published, IGrid grid,
+        ICraftingJob job, BaseActionSource source, boolean prioritizePower) {
+        NativeECOCpu best = null;
+        var order = ecoOrder(source, prioritizePower);
+        for (var cpu : published) {
+            if (cpu instanceof NativeECOCpu eco && !eco.isBusy()
+                && canStartNewThread(eco, grid, job, source)
+                && (best == null || order.compare(eco, best) < 0)) best = eco;
+        }
+        return best;
+    }
+
+    public static @Nullable ICraftingLink submitSelected(NativeECOCpu cpu, IGrid grid, ICraftingJob job,
+        BaseActionSource source, @Nullable ICraftingRequester requester, boolean follow) {
+        ICraftingLink link = cpu.submitJob(grid, job, source, requester);
+        if (link != null) follow(cpu, source, follow);
+        return link;
+    }
+
+    private static Comparator<NativeECOCpu> ecoOrder(BaseActionSource source, boolean prioritizePower) {
+        Comparator<NativeECOCpu> order = Comparator.comparingInt(NativeECOCpu::getCoProcessors)
+            .thenComparingLong(
+                cpu -> cpu.runtime()
+                    .submissionStorage());
+        if (prioritizePower) order = order.reversed();
+        return Comparator.comparing(
+            (NativeECOCpu cpu) -> !cpu.runtime()
+                .isPreferredFor(source))
+            .thenComparing(order);
+    }
+
     @Nullable
     public static ICraftingLink submit(Iterable<CraftingCPUCluster> published, IGrid grid, NativeECOCraftingJob job,
         @Nullable ICraftingRequester requester, @Nullable ICraftingCPU target, boolean prioritizePower,
@@ -66,23 +108,12 @@ public final class NativeECOCpuSelection {
         if (job.isSimulation() || !job.belongsToGrid(grid)) return null;
         if (target != null && !(target instanceof NativeECOCpu)) return null;
         List<NativeECOCpu> candidates = new ArrayList<>();
-        for (CraftingCPUCluster cpu : published)
-            if (cpu instanceof NativeECOCpu && (target == null || target == cpu) && cpu.isActive()
-            // An explicitly selected busy ECO CPU still admits into its pool's free thread.
-                && (target != null || !cpu.isBusy())
-                && ((NativeECOCpu) cpu).runtime()
-                    .hasFreeThread()
-                && cpu.getAvailableStorage() >= job.getByteTotal()
-                && allows(cpu, source)) candidates.add((NativeECOCpu) cpu);
+        for (CraftingCPUCluster cpu : published) {
+            if (cpu instanceof NativeECOCpu eco && (target == null ? !cpu.isBusy() : target == cpu)
+                && canStartNewThread(eco, grid, job, source)) candidates.add(eco);
+        }
         if (!candidates.isEmpty()) {
-            Comparator<NativeECOCpu> order = Comparator.comparingInt(NativeECOCpu::getCoProcessors)
-                .thenComparingLong(NativeECOCpu::getAvailableStorage);
-            if (prioritizePower) order = order.reversed();
-            candidates.sort(
-                Comparator.comparing(
-                    (NativeECOCpu cpu) -> !cpu.runtime()
-                        .isPreferredFor(source))
-                    .thenComparing(order));
+            candidates.sort(ecoOrder(source, prioritizePower));
             // Identities of one pool (placeholder, members, finished CPUs) submit into the same cluster: try it once.
             Set<Object> pools = Collections.newSetFromMap(new IdentityHashMap<>());
             for (NativeECOCpu cpu : candidates) {
@@ -90,11 +121,8 @@ public final class NativeECOCpuSelection {
                     cpu.runtime()
                         .submissionPool()))
                     continue;
-                ICraftingLink link = cpu.submitJob(grid, job, source, requester);
-                if (link != null) {
-                    follow(cpu, source, follow);
-                    return link;
-                }
+                ICraftingLink link = submitSelected(cpu, grid, job, source, requester, follow);
+                if (link != null) return link;
                 // A confirmed stock deficit is shared by all pools. An admission without a link must not be retried.
                 if (source instanceof ConfirmSubmitSource confirmation
                     && confirmation.hasAdmissionDecision(job.sourcePlan())) return null;
@@ -107,6 +135,7 @@ public final class NativeECOCpuSelection {
         for (CraftingCPUCluster cpu : published) if (!(cpu instanceof NativeECOCpu) && cpu.isActive()
             && !cpu.isBusy()
             && cpu.getAvailableStorage() >= job.getByteTotal()
+            && job.supportsCPUCluster(cpu)
             && allows(cpu, source)) natives.add(cpu);
         if (natives.isEmpty()) return null;
         // AE2's own order: fewest co-processors first, most when power is prioritised; it tries only the best.

@@ -399,45 +399,37 @@ public final class NativeECOCpu extends CraftingCPUCluster
     @Override
     public ICraftingLink submitJob(IGrid grid, ICraftingJob job, BaseActionSource source,
         ICraftingRequester requester) {
-        if (job != null && !job.isSimulation() && !(job instanceof NativeECOCraftingJob)) {
-            ICraftingLink merged = tryMerge(grid, job, source, requester);
-            if (merged != null) return merged;
-        }
-        // A busy identity submits through its cluster like the idle placeholder does: the pool spawns a fresh CPU
-        // on a free thread and never hands this running CPU a second plan.
         if (job == null || job.isSimulation()
-            || runtime.isBusy() && !runtime.hasFreeThread()
-            || !runtime.isActive()
-            || job.getByteTotal() > runtime.availableStorage()
+            || getGrid() != grid
+            || !isActive()
+            || !NativeECOCpuSelection.allows(this, source)
             || !job.supportsCPUCluster(this)) return null;
+        boolean merge = requester == null && canMergeNativeJob(job);
+        if ((!merge && !runtime.hasFreeThread()) || job.getByteTotal() > runtime.submissionStorage()) return null;
         if (job instanceof NativeECOCraftingJob) {
             var ecoJob = (NativeECOCraftingJob) job;
             return ecoJob.belongsToGrid(grid) ? runtime.submit(ecoJob.sourcePlan(), source, requester) : null;
         }
         try {
-            return runtime.submit(NativeJobPlan.capture(grid, job, source, runtime.world()), source, requester);
+            var plan = NativeJobPlan.capture(grid, job, source, runtime.world());
+            return merge ? runtime.merge(plan, source) : runtime.submit(plan, source, requester);
         } catch (appeng.crafting.CraftBranchFailure changedInventory) {
+            if (source instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.confirm.ConfirmSubmitSource confirmation) {
+                var missing = changedInventory.getMissing();
+                var key = AEKey.fromNative(missing);
+                if (key != null) confirmation.recordMissing(new GenericStack(key, missing.getStackSize()));
+            }
             return null;
         }
     }
 
-    /**
-     * GTNH {@code CraftingCPUCluster#submitJob} preamble: a player's standalone request for the output this busy CPU
-     * is crafting merges into it when the extra bytes fit, instead of being rejected as busy.
-     */
-    private ICraftingLink tryMerge(IGrid grid, ICraftingJob job, BaseActionSource source,
-        ICraftingRequester requester) {
-        if (requester != null || !runtime.isBusy() || !runtime.isActive() || !isCraftingLinkStandalone()) return null;
-        IAEStack<?> running = getFinalMultiOutput();
-        if (running == null || job.getOutput() == null
-            || !job.getOutput()
-                .isSameType((Object) running)
-            || runtime.availableStorage() < runtime.usedStorage() + job.getByteTotal()) return null;
-        try {
-            return runtime.merge(NativeJobPlan.capture(grid, job, source, runtime.world()), source);
-        } catch (appeng.crafting.CraftBranchFailure changedInventory) {
-            return null;
-        }
+    public boolean canMergeNativeJob(ICraftingJob job) {
+        return !(job instanceof NativeECOCraftingJob) && isBusy()
+            && job.getOutput() != null
+            && job.getByteTotal() >= 0
+            && runtime.usedStorage() <= Long.MAX_VALUE - job.getByteTotal()
+            && job.getByteTotal() <= runtime.submissionStorage()
+            && runtime.canMergeVanillaJob(AEKey.fromNative(job.getOutput()));
     }
 
     @Override

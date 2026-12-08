@@ -120,6 +120,18 @@ public final class ECOCraftingNativeRuntime implements NativeECOCpuRuntime {
     }
 
     @Override
+    public long submissionStorage() {
+        return cpu.getCluster()
+            .getAvailableStorage();
+    }
+
+    @Override
+    public boolean canMergeVanillaJob(AEKey output) {
+        return cpu.getLogic()
+            .canMergeVanillaJob(output);
+    }
+
+    @Override
     public long usedStorage() {
         return cpu.isBusy() && cpu.getPlan() != null ? cpu.getPlan()
             .bytes() : 0;

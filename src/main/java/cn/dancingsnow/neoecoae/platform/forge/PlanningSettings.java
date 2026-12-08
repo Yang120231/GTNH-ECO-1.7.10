@@ -120,6 +120,10 @@ public final class PlanningSettings {
     @Config.LangKey("neoecoae.configuration.crafting")
     public static final class Crafting {
 
+        @Config.Comment("Log crafting confirmation CPU admission and rollback details, once per submission")
+        @Config.DefaultBoolean(false)
+        public static boolean ecoCraftSubmissionDebug;
+
         @Config.Comment("Shared planning session time budget in milliseconds")
         @Config.DefaultInt(120_000)
         @Config.RangeInt(min = 1, max = 600_000)

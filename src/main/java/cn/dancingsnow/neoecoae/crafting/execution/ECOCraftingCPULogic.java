@@ -134,26 +134,31 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
      * @return the running job's link on success, null when this CPU cannot merge the plan
      */
     @Nullable
+    boolean canMergeVanillaJob(AEKey output) {
+        var current = job;
+        return current != null && current.vanillaExecution
+            && !current.suspended
+            && current.permanentExecutionError == null
+            && !current.exactOrder
+            && bigOrder.progress() == null
+            && current.link.isStandalone()
+            && !current.link.isCanceled()
+            && current.finalOutput != null
+            && current.finalOutput.what()
+                .equals(output)
+            && cpu.isActive();
+    }
+
     public ICraftingLink tryMergeVanillaJob(GridView grid,
         cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingPlan plan, IActionSource src) {
+        if (grid == null || !plan.vanillaExecution()
+            || !canMergeVanillaJob(
+                plan.finalOutput()
+                    .what()))
+            return null;
         var current = job;
-        if (current == null || grid == null
-            || !plan.vanillaExecution()
-            || !current.vanillaExecution
-            || current.suspended
-            || current.permanentExecutionError != null
-            || current.exactOrder
-            || bigOrder.progress() != null
-            || !current.link.isStandalone()
-            || current.link.isCanceled()
-            || current.finalOutput == null
-            || !current.finalOutput.what()
-                .equals(
-                    plan.finalOutput()
-                        .what())
-            || !cpu.isActive()) return null;
         var previous = cpu.getPlan();
-        if (previous == null) return null;
+        if (previous == null || plan.bytes() < 0 || previous.bytes() > Long.MAX_VALUE - plan.bytes()) return null;
         var merged = new cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingPlan(
             new GenericStack(
                 current.finalOutput.what(),
@@ -162,7 +167,7 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
                         .amount(),
                     plan.finalOutput()
                         .amount())),
-            cn.dancingsnow.neoecoae.crafting.amount.NEMath.saturatingAdd(previous.bytes(), plan.bytes()),
+            previous.bytes() + plan.bytes(),
             previous.simulation(),
             previous.multiplePaths(),
             new KeyCounter(),
@@ -175,8 +180,14 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
         // Stage into a scratch inventory: a failed extraction must roll back only this request, never the running
         // job's materials (native mergeJob restores its backup inventory for the same reason).
         var staged = new ListCraftingInventory(ignored -> {});
-        if (cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper
-            .tryExtractInitialItems(plan, grid, staged, src) != null) {
+        var missing = cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper
+            .tryExtractInitialItems(plan, grid, staged, src);
+        var confirmation = src
+            .nativeSource() instanceof cn.dancingsnow.neoecoae.platform.ae2.crafting.confirm.ConfirmSubmitSource receipt
+                ? receipt
+                : null;
+        if (missing != null) {
+            if (confirmation != null) confirmation.recordMissing(missing);
             // Whatever the rollback could not put back into the network stays in this CPU's custody.
             boolean kept = false;
             for (var entry : staged.list) {
@@ -191,11 +202,19 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
             .replaceMergedPlan(cpu, merged)) {
             var storage = grid.getStorageService()
                 .getInventory();
+            boolean kept = false;
             for (var entry : staged.list) {
                 long returned = storage.insert(entry.getKey(), entry.getLongValue(), Actionable.MODULATE, src);
-                if (returned < entry.getLongValue())
+                if (returned < entry.getLongValue()) {
                     inventory.insert(entry.getKey(), entry.getLongValue() - returned, Actionable.MODULATE);
+                    kept = true;
+                }
+                if (confirmation != null && confirmation.tracing()) confirmation.trace(
+                    "merge-rollback",
+                    "key=" + entry
+                        .getKey() + " returned=" + returned + " retained=" + (entry.getLongValue() - returned));
             }
+            if (kept) markCpuDirty();
             return null;
         }
         for (var entry : staged.list) {

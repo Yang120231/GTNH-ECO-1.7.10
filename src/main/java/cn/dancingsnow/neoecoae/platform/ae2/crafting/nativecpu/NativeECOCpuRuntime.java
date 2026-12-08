@@ -50,6 +50,10 @@ public interface NativeECOCpuRuntime extends ECOCraftingOutputRouter {
 
     long availableStorage();
 
+    long submissionStorage();
+
+    boolean canMergeVanillaJob(AEKey output);
+
     long usedStorage();
 
     int coProcessors();
