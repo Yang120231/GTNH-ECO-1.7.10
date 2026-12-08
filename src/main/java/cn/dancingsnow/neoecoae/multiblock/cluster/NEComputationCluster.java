@@ -218,7 +218,15 @@ public class NEComputationCluster extends NECluster<NEComputationCluster>
     /** Whether a new job can still spawn a CPU in this host's admission pool (network or standalone). */
     @Override
     public boolean hasFreeThread() {
-        return getActiveCPUCount() < getMaxThreads();
+        if (!isActive()) return false;
+        if (networkCluster == null) return getActiveCPUCount() < getMaxThreads() && hasLocalFreeSlot();
+        var node = getNode();
+        return node != null && networkCluster.hasFreeThread(node.getGrid());
+    }
+
+    boolean hasLocalFreeSlot() {
+        for (var core : threadingCores) if (core.hasFreeSlot()) return true;
+        return false;
     }
 
     @Override
@@ -248,15 +256,7 @@ public class NEComputationCluster extends NECluster<NEComputationCluster>
     }
 
     public int getActiveCPUCount() {
-        if (networkCluster == null) {
-            return getActiveCPUs().size();
-        }
-        int total = 0;
-        for (NEComputationCluster member : networkCluster.getMembers()) {
-            total += member.getActiveCPUs()
-                .size();
-        }
-        return total;
+        return networkCluster == null ? getActiveCPUs().size() : networkCluster.getActiveCPUCount();
     }
 
     @Override
@@ -521,6 +521,7 @@ public class NEComputationCluster extends NECluster<NEComputationCluster>
         }
         // Finished jobs must not keep their thread or bytes until the next crafting-cache tick.
         pruneInactiveCPUs();
+        if (!hasFreeThread()) return CraftingSubmitResult.CPU_BUSY;
         if (this.availableStorage < job.bytes()) {
             return CraftingSubmitResult.CPU_TOO_SMALL;
         }

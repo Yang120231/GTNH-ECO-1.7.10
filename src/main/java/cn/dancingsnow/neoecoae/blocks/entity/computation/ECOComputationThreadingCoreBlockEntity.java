@@ -43,15 +43,23 @@ public class ECOComputationThreadingCoreBlockEntity extends
 
     @Nullable
     public ECOCraftingCPU spawn(ICraftingPlan plan) {
+        int slot = freeSlot();
+        if (slot < 0) return null;
+        ECOCraftingCPU cpu = new ECOCraftingCPU(cluster, plan, this);
+        cpus[slot] = cpu;
+        markForUpdate();
+        return cpu;
+    }
+
+    public boolean hasFreeSlot() {
+        return freeSlot() >= 0;
+    }
+
+    private int freeSlot() {
         for (int i = 0; i < cpus.length; i++) {
-            if (cpus[i] == null && deferredInit[i] == null) {
-                ECOCraftingCPU cpu = new ECOCraftingCPU(cluster, plan, this);
-                cpus[i] = cpu;
-                markForUpdate();
-                return cpu;
-            }
+            if (cpus[i] == null && deferredInit[i] == null) return i;
         }
-        return null;
+        return -1;
     }
 
     public boolean isWorking() {

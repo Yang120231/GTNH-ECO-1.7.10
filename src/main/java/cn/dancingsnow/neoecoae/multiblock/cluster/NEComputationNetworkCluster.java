@@ -7,6 +7,7 @@ import java.util.function.ToLongFunction;
 
 import net.minecraft.item.ItemStack;
 
+import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.ICraftingRequester;
 import cn.dancingsnow.neoecoae.api.capability.ECOFeature;
 import cn.dancingsnow.neoecoae.api.computation.ECOComputationCells;
@@ -258,6 +259,24 @@ public class NEComputationNetworkCluster {
         return false;
     }
 
+    int getActiveCPUCount() {
+        int total = 0;
+        for (var member : members) total += member.getActiveCPUs()
+            .size();
+        return total;
+    }
+
+    boolean hasFreeThread(IGrid grid) {
+        if (grid == null || hasPendingCapacity() || getActiveCPUCount() >= getTotalThreads()) return false;
+        boolean free = false;
+        for (var member : members) {
+            if (member.hasUnvalidatedRemoval()) return false;
+            var node = member.getNode();
+            free |= member.isActive() && node != null && node.getGrid() == grid && member.hasLocalFreeSlot();
+        }
+        return free;
+    }
+
     public ICraftingSubmitResult submitJob(GridView grid, ICraftingPlan job, IActionSource src,
         ICraftingRequester requestingMachine) {
         if (hasPendingCapacity()) return CraftingSubmitResult.CPU_OFFLINE;
@@ -273,6 +292,7 @@ public class NEComputationNetworkCluster {
         for (NEComputationCluster member : members) {
             member.pruneInactiveCPUs();
         }
+        if (!hasFreeThread(grid.nativeGrid())) return CraftingSubmitResult.CPU_BUSY;
         if (job.bytes() > getPooledAvailableStorage()) {
             return CraftingSubmitResult.CPU_TOO_SMALL;
         }
