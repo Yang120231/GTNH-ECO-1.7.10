@@ -67,10 +67,12 @@ public abstract class ContainerCraftConfirmStartMixin {
     }
 
     @WrapOperation(
-        method = "detectAndSendChanges",
+        method = "detectAndSendChanges()V",
+        remap = true,
         at = @At(
             value = "INVOKE",
-            target = "Lappeng/container/implementations/ContainerCPUTable;detectAndSendChanges(Lappeng/api/networking/IGrid;Ljava/util/List;)V"))
+            target = "Lappeng/container/implementations/ContainerCPUTable;detectAndSendChanges(Lappeng/api/networking/IGrid;Ljava/util/List;)V",
+            remap = false))
     private void neoecoae$selectDefaultCpu(ContainerCPUTable table, IGrid grid, List<?> crafters,
         Operation<Void> original) {
         int previous = table.selectedCpuSerial;
@@ -83,8 +85,12 @@ public abstract class ContainerCraftConfirmStartMixin {
     }
 
     @ModifyArg(
-        method = "detectAndSendChanges",
-        at = @At(value = "INVOKE", target = "Lappeng/container/implementations/ContainerCraftConfirm;setNoCPU(Z)V"))
+        method = "detectAndSendChanges()V",
+        remap = true,
+        at = @At(
+            value = "INVOKE",
+            target = "Lappeng/container/implementations/ContainerCraftConfirm;setNoCPU(Z)V",
+            remap = false))
     private boolean neoecoae$requireMatchingCpu(boolean empty) {
         var container = (ContainerCraftConfirm) (Object) this;
         return empty || ECOCraftConfirmTracker.managesCpuSelection(container) && container.cpuTable.getCPUs()
