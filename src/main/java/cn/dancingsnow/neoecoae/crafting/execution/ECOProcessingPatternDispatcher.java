@@ -6,6 +6,7 @@ import org.jetbrains.annotations.Nullable;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.energy.IEnergyGrid;
+import appeng.util.ScheduledReason;
 import cn.dancingsnow.neoecoae.api.me.pattern.ECOPatternWrappers;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
 import cn.dancingsnow.neoecoae.compat.ae2.ECOProcessingExecutionPattern;
@@ -66,25 +67,31 @@ final class ECOProcessingPatternDispatcher {
         return state.eligibility.supported();
     }
 
-    boolean isCircuitRequest(ECOCraftingDispatchRequest request) {
+    static boolean isCircuitRequest(ECOCraftingDispatchRequest request) {
         return request.inputs().length == 0 && request.outputs()
             .size() == 1
             && request.remainders()
                 .isEmpty()
-            && request.pattern() instanceof NativePatternDetails nativePattern
+            && isCircuitPattern(request.pattern());
+    }
+
+    static boolean isCircuitPattern(IPatternDetails pattern) {
+        return pattern instanceof NativePatternDetails nativePattern && pattern.getInputs().length == 0
+            && pattern.getOutputs()
+                .size() == 1
             && ProgrammableHatchCrafting.isCircuitPattern(nativePattern.nativeDetails());
     }
 
     long tryInstantCircuitDispatch(ECOCraftingDispatchRequest request, ICraftingProvider provider, IEnergyGrid service,
         Consumer<ICraftingProvider> mark) {
-        if (!(provider instanceof NativeCraftingProvider nativeProvider)
+        if (!(provider instanceof NativeCraftingProvider nativeProvider) || request.job().finalOutput == null
             || !nativeProvider.canDeliverCircuitInstantly(request.pattern())) return 0;
         var output = request.outputs()
             .iterator()
             .next();
         var key = output.getKey();
         long perCraft = output.getLongValue();
-        if (perCraft <= 0) return 0;
+        if (perCraft <= 0 || key.matches(request.job().finalOutput)) return 0;
         long capacity = request.job().exactOrder ? Long.MAX_VALUE
             : (Long.MAX_VALUE - request.inventory().list.get(key)) / perCraft;
         var batch = ECOBatchDispatchPlanning
@@ -128,7 +135,7 @@ final class ECOProcessingPatternDispatcher {
     }
 
     /** Both planners offer all legal copies in one native call. Only the int API and normal job/ledger limits apply. */
-    static long submitCircuitBatch(ECOCraftingDispatchRequest request, NativeCraftingProvider provider,
+    private static long submitCircuitBatch(ECOCraftingDispatchRequest request, NativeCraftingProvider provider,
         IEnergyGrid service, ECOCraftingEnergyTransaction energy, Runnable mark) {
         var plan = ECOBatchDispatchPlanning
             .plan(request, provider, Integer.MAX_VALUE, Long.MAX_VALUE, 0, service, ECOBatchMode.LINEAR);
@@ -149,6 +156,11 @@ final class ECOProcessingPatternDispatcher {
                 return accepted == 0 ? ECOBatchAdmission.rejected() : ECOBatchAdmission.accepted(accepted, false);
             })
             .acceptedCrafts();
+    }
+
+    static ScheduledReason circuitRejectionReason(NativeCraftingProvider provider) {
+        var reason = provider.scheduledReason();
+        return reason == ScheduledReason.UNDEFINED ? ScheduledReason.SOMETHING_STUCK : reason;
     }
 
     /** One visit of the shared ramp: full pushes double, refusals halve, an occupied target waits a tick. */

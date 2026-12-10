@@ -99,7 +99,6 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
     public ECOCraftingCPULogic(ECOCraftingCPU cpu) {
         this.cpu = cpu;
         this.energyTransaction = new ECOCraftingEnergyTransaction(this::markCpuDirty, TickClock::currentTick);
-        this.vanillaExecutor = new ECOVanillaCraftingExecutor(this, energyTransaction);
         this.dispatchAccounting = new ECOCraftingDispatchAccounting(
             this::postChange,
             this::markCpuDirty,
@@ -109,11 +108,14 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
                 ECOCraftingLifecycle.firePatternDispatched(event);
             });
         this.fastPathDispatcher = new ECOCraftingFastPathDispatcher(this, energyTransaction, dispatchAccounting);
+        var processingDispatcher = new ECOProcessingPatternDispatcher(this, energyTransaction, dispatchAccounting);
         this.providerDispatcher = new ECOCraftingProviderDispatcher(
             this,
             fastPathDispatcher,
+            processingDispatcher,
             energyTransaction,
             dispatchAccounting);
+        this.vanillaExecutor = new ECOVanillaCraftingExecutor(this, energyTransaction, processingDispatcher);
         this.taskScheduler = new ECOCraftingTaskScheduler(providerDispatcher);
         this.outputDelivery = new ECOCraftingOutputDelivery(this);
         this.view = new ECOCraftingCpuView(this);

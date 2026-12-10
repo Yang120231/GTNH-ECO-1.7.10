@@ -37,10 +37,11 @@ final class ECOCraftingProviderDispatcher {
     private final ECOCraftingDispatchAccounting accounting;
 
     ECOCraftingProviderDispatcher(ECOCraftingCPULogic owner, ECOCraftingFastPathDispatcher fastPath,
-        ECOCraftingEnergyTransaction energyTransaction, ECOCraftingDispatchAccounting accounting) {
+        ECOProcessingPatternDispatcher processing, ECOCraftingEnergyTransaction energyTransaction,
+        ECOCraftingDispatchAccounting accounting) {
         this.owner = owner;
         this.fastPath = fastPath;
-        this.processing = new ECOProcessingPatternDispatcher(owner, energyTransaction, accounting);
+        this.processing = processing;
         this.energyTransaction = energyTransaction;
         this.accounting = accounting;
     }
@@ -91,22 +92,18 @@ final class ECOCraftingProviderDispatcher {
         ECOCraftingDispatchBudget budget, IEnergyGrid energyService, Consumer<ICraftingProvider> markProviderAttempt,
         ECOCraftingNormalPush normalPush) {
         Iterator<ICraftingProvider> providers = traversal;
-        if (processing.isCircuitRequest(originalRequest)) {
+        appeng.util.ScheduledReason rejectedReason = null;
+        if (ECOProcessingPatternDispatcher.isCircuitRequest(originalRequest)) {
             var counted = new ArrayList<NativeCraftingProvider>();
             var fallback = new ArrayList<ICraftingProvider>();
-            boolean dependency = originalRequest.job().finalOutput != null && !originalRequest.outputs()
-                .iterator()
-                .next()
-                .getKey()
-                .matches(originalRequest.job().finalOutput);
             while (providers.hasNext()) {
+                if (owner.getJob() != originalRequest.job() || originalRequest.job().suspended
+                    || !budget.canStartSubmission()) return Result.none();
                 var provider = providers.next();
-                if (dependency) {
-                    long accepted = processing
-                        .tryInstantCircuitDispatch(originalRequest, provider, energyService, markProviderAttempt);
-                    if (accepted > 0) return Result.accepted(accepted, true);
-                    if (originalRequest.job().suspended) return Result.none();
-                }
+                long accepted = processing
+                    .tryInstantCircuitDispatch(originalRequest, provider, energyService, markProviderAttempt);
+                if (accepted > 0) return Result.accepted(accepted, true);
+                if (originalRequest.job().suspended) return Result.none();
                 if (provider instanceof NativeCraftingProvider nativeProvider
                     && nativeProvider.supportsCircuitBatch(originalRequest.pattern())) counted.add(nativeProvider);
                 else fallback.add(provider);
@@ -116,15 +113,22 @@ final class ECOCraftingProviderDispatcher {
             for (var provider : counted) {
                 if (budget.remainingScaled() <= 0 || !budget.canStartSubmission()) break;
                 if (owner.getJob() != originalRequest.job() || originalRequest.job().suspended) return Result.none();
+                if (provider.isBusy()) {
+                    rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
+                    continue;
+                }
                 var live = withAllowedCrafts(
                     originalRequest,
                     Math.min(originalRequest.allowedCrafts(), liveTaskRemaining(originalRequest)));
+                int submissionsBefore = budget.remainingScaled();
                 long accepted = processing.dispatchCircuitBatch(live, provider, energyService, () -> {
                     budget.recordScaledProbe();
                     markProviderAttempt.accept(provider);
                 });
                 if (accepted > 0) return Result.accepted(accepted, true);
                 if (originalRequest.job().suspended) return Result.none();
+                if (budget.remainingScaled() < submissionsBefore)
+                    rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
             }
             providers = fallback.iterator();
         }
@@ -134,7 +138,6 @@ final class ECOCraftingProviderDispatcher {
 
         long remainingCrafts = request.allowedCrafts();
         long totalAccepted = 0L;
-        appeng.util.ScheduledReason rejectedReason = null;
         boolean firstProvider = true;
         while (true) {
             if (providers != traversal && !firstProvider && !budget.hasTime()) break;

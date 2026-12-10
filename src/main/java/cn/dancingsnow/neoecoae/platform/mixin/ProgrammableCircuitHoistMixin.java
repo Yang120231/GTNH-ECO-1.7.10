@@ -3,9 +3,11 @@ package cn.dancingsnow.neoecoae.platform.mixin;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import appeng.api.storage.data.IAEStack;
+import appeng.crafting.v2.CraftingContext;
+import appeng.crafting.v2.resolvers.CraftableItemResolver.CraftFromPatternTask;
 import appeng.me.cluster.implementations.CraftingCPUCluster;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpu;
 
@@ -13,13 +15,9 @@ import cn.dancingsnow.neoecoae.platform.ae2.crafting.nativecpu.NativeECOCpu;
 @Mixin(targets = "reobf.proghatches.ae.CircuitHoistTally", remap = false)
 public abstract class ProgrammableCircuitHoistMixin {
 
-    @Redirect(
-        method = "deliverInstantly",
-        at = @At(
-            value = "INVOKE",
-            target = "Lappeng/me/cluster/implementations/CraftingCPUCluster;addStorage(Lappeng/api/storage/data/IAEStack;)V"),
-        require = 0)
-    private static void neoecoae$recordGeneratedCircuits(CraftingCPUCluster cpu, IAEStack<?> stack) {
-        NativeECOCpu.addInstantCraftingStorage(cpu, stack);
+    @Inject(method = "deliverInstantly", at = @At("HEAD"), cancellable = true, require = 0)
+    private static void neoecoae$deferInstantDelivery(CraftingContext context, CraftingCPUCluster cpu,
+        CraftFromPatternTask task, long crafts, CallbackInfoReturnable<Boolean> callback) {
+        if (NativeECOCpu.isCollectingNativePlan(cpu)) callback.setReturnValue(false);
     }
 }

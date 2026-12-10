@@ -443,21 +443,14 @@ public final class NativeECOCpu extends CraftingCPUCluster
         return runtime.neoecoae$insertExactIntoCpuForJob(job, key, amount, mode);
     }
 
-    public static void addInstantCraftingStorage(CraftingCPUCluster cpu, IAEStack<?> stack) {
-        if (cpu instanceof NativeJobPlan collector) {
-            var key = AEKey.fromNative(stack);
-            if (key != null)
-                collector.generated.set(key, Math.addExact(collector.generated.get(key), stack.getStackSize()));
-        } else {
-            cpu.addStorage(stack);
-        }
+    public static boolean isCollectingNativePlan(CraftingCPUCluster cpu) {
+        return cpu instanceof NativeJobPlan;
     }
 
     /** Snapshot native job by using its original staging transaction without committing any network extraction. */
     private static final class NativeJobPlan extends CraftingCPUCluster {
 
         private final KeyCounter used = new KeyCounter(), emitted = new KeyCounter();
-        private final KeyCounter generated = new KeyCounter();
         private final Map<IPatternDetails, Long> patterns = new LinkedHashMap<>();
         private final net.minecraft.world.World world;
 
@@ -507,7 +500,7 @@ public final class NativeECOCpu extends CraftingCPUCluster
                 collector.used,
                 collector.emitted,
                 new KeyCounter(),
-                collector.patterns).markVanillaExecution(collector.generated);
+                collector.patterns).markVanillaExecution();
         }
     }
 }
