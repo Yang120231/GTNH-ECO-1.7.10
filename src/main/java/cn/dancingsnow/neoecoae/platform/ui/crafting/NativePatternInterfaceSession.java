@@ -33,6 +33,11 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
     private int probeSerial, pendingProbe, answeredProbe;
     private String matchedInputs = "", matchedOutputs = "";
     private static final int SEARCH_BATCH = 24;
+    static final int ACTION_INSERT_CARRIED = 5, ACTION_QUICK_MOVE = 6, ACTION_REPLACE = 7;
+    /** Extra rows sent above and below the visible six. */
+    private static final int WINDOW_MARGIN = 4;
+    /** Minimum gap between viewport requests while the player drags or wheels. */
+    private static final long VIEWPORT_REQUEST_MS = 100;
     private volatile String inputs = "", outputs = "";
     private volatile int offset;
     private static final int OPERATION_TRANSFER = 1, OPERATION_ORGANIZE = 2;
@@ -52,9 +57,12 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
 
     public void search(boolean output, String query) {
         String bounded = query == null ? "" : query.substring(0, Math.min(128, query.length()));
+        if (bounded.equals(output ? outputs : inputs)) return;
         if (output) outputs = bounded;
         else inputs = bounded;
         offset = 0;
+        // The client mirrors the server's reset so its local viewport starts at the top of the new results.
+        viewOffset = requestedOffset = 0;
     }
 
     private List<ECOCraftingPatternBusBlockEntity> buses() {
@@ -147,12 +155,15 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
         tag.putInt("incompatible", incompatible);
         tag.putBoolean("online", host.isTargetOnline());
         var page = new ListTag();
-        for (int index = offset * 9; index < Math.min(matches.size(), offset * 9 + 54); index++) {
+        // Send a few rows around the viewport so the client can scroll locally before the next snapshot arrives.
+        int pageStart = Math.max(0, offset - WINDOW_MARGIN) * 9;
+        tag.putInt("pageStart", pageStart);
+        for (int index = pageStart; index < Math.min(matches.size(), (offset + 6 + WINDOW_MARGIN) * 9); index++) {
             var target = matches.get(index);
             var row = new CompoundTag();
             row.putInt("token", target.token);
             row.put("stack", ItemStacks.save(RegistryAccess.EMPTY, target.expected));
-            row.put("display", ItemStacks.save(RegistryAccess.EMPTY, displayStack(target.expected)));
+            row.put("display", ItemStacks.save(RegistryAccess.EMPTY, target.display(this)));
             row.putLong(
                 "bus",
                 target.bus.getBlockPos()
@@ -242,7 +253,16 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
             transfer();
             return;
         }
-        if (action != 1 && action != 2) throw new IllegalArgumentException("Unknown pattern preview action " + action);
+        if (action == ACTION_INSERT_CARRIED) {
+            insertCarried();
+            return;
+        }
+        if (action == ACTION_QUICK_MOVE) {
+            quickMoveFromInventory(argument);
+            return;
+        }
+        if (action != 1 && action != 2 && action != ACTION_REPLACE)
+            throw new IllegalArgumentException("Unknown pattern preview action " + action);
         var target = targets.get(argument);
         if (target == null || !buses().contains(target.bus)
             || target.bus.isInvalid()
@@ -254,6 +274,10 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
         var player = getSyncManager().getPlayer();
         var inventory = target.bus.getInternalInventory();
         ItemStack stack = inventory.getStackInSlot(target.slot), cursor = player.inventory.getItemStack();
+        if (action == ACTION_REPLACE) {
+            replace(target, cursor);
+            return;
+        }
         if (action == 2) {
             if (ItemStacks.isEmpty(stack)) return;
             var moving = stack.copy();
@@ -262,10 +286,100 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
         } else if (ItemStacks.isEmpty(cursor)) {
             player.inventory.setItemStack(inventory.extractItem(target.slot, 1, false));
         } else if (ItemStacks.isEmpty(stack)) {
+            if (holdsPattern(cursor, null)) return;
             player.inventory.setItemStack(inventory.insertItem(target.slot, cursor, false));
         }
         player.inventory.markDirty();
         cn.dancingsnow.neoecoae.platform.minecraft.NativePlayerInventory.syncMenu(player);
+    }
+
+    /** Insert the held pattern into the first free slot, anywhere on the buses. */
+    private void insertCarried() {
+        var player = getSyncManager().getPlayer();
+        ItemStack cursor = player.inventory.getItemStack();
+        if (ItemStacks.isEmpty(cursor)) return;
+        ItemStack remaining = insertAnywhere(cursor);
+        if (remaining == cursor) return;
+        player.inventory.setItemStack(ItemStacks.isEmpty(remaining) ? null : remaining);
+        player.inventory.markDirty();
+        cn.dancingsnow.neoecoae.platform.minecraft.NativePlayerInventory.syncMenu(player);
+    }
+
+    /** Shift click on a pattern in the player's main inventory. */
+    private void quickMoveFromInventory(int slot) {
+        var player = getSyncManager().getPlayer();
+        if (slot < 0 || slot >= player.inventory.mainInventory.length
+            || !ItemStacks.isEmpty(player.inventory.getItemStack())) return;
+        ItemStack stack = player.inventory.getStackInSlot(slot);
+        if (ItemStacks.isEmpty(stack)) return;
+        ItemStack remaining = insertAnywhere(stack);
+        if (remaining == stack) return;
+        player.inventory.setInventorySlotContents(slot, ItemStacks.isEmpty(remaining) ? null : remaining);
+        player.inventory.markDirty();
+        cn.dancingsnow.neoecoae.platform.minecraft.NativePlayerInventory.syncMenu(player);
+    }
+
+    /**
+     * Puts one pattern into the first empty bus slot that accepts it. A pattern the buses already hold is refused,
+     * matching the duplicate rule of the organize pass.
+     *
+     * @return {@code source} itself when nothing moved, otherwise what is left of it
+     */
+    private ItemStack insertAnywhere(ItemStack source) {
+        if (ItemStacks.isEmpty(source) || holdsPattern(source, null)) return source;
+        for (var bus : buses()) {
+            if (bus.isInvalid()) continue;
+            var inventory = bus.getInternalInventory();
+            for (int slot = 0; slot < inventory.size(); slot++) {
+                if (!ItemStacks.isEmpty(inventory.getStackInSlot(slot)) || !inventory.isItemValid(slot, source))
+                    continue;
+                ItemStack remaining = inventory.insertItem(slot, ItemStacks.copyWithCount(source, 1), false);
+                if (ItemStacks.isEmpty(remaining)) return ItemStacks.copyWithCount(source, source.stackSize - 1);
+            }
+        }
+        return source;
+    }
+
+    /** Swap the held pattern with the one in {@code target}. */
+    private void replace(Target target, ItemStack cursor) {
+        var player = getSyncManager().getPlayer();
+        var inventory = target.bus.getInternalInventory();
+        ItemStack old = inventory.getStackInSlot(target.slot);
+        if (ItemStacks.isEmpty(cursor) || !inventory.isItemValid(target.slot, cursor) || holdsPattern(cursor, target))
+            return;
+        if (ItemStacks.isEmpty(old)) {
+            player.inventory.setItemStack(
+                inventory.insertItem(target.slot, ItemStacks.copyWithCount(cursor, 1), false) == null
+                    ? ItemStacks.copyWithCount(cursor, cursor.stackSize - 1)
+                    : cursor);
+        } else if (cursor.stackSize == 1) {
+            inventory.setStackInSlot(target.slot, cursor.copy());
+            player.inventory.setItemStack(old.copy());
+        } else {
+            // The hand still holds more of the new pattern, so the old one goes to the inventory. Bus slots hold a
+            // single pattern, so this either moves it whole or not at all.
+            if (!player.inventory.addItemStackToInventory(ItemStacks.copyWithCount(old, 1))) return;
+            inventory.setStackInSlot(target.slot, ItemStacks.copyWithCount(cursor, 1));
+            player.inventory.setItemStack(ItemStacks.copyWithCount(cursor, cursor.stackSize - 1));
+        }
+        player.inventory.markDirty();
+        cn.dancingsnow.neoecoae.platform.minecraft.NativePlayerInventory.syncMenu(player);
+    }
+
+    /** Whether any bus slot, other than {@code except}, already holds this exact pattern. */
+    private boolean holdsPattern(ItemStack pattern, Target except) {
+        if (ItemStacks.isEmpty(pattern)) return false;
+        for (var bus : buses()) {
+            var inventory = bus.getInternalInventory();
+            for (int slot = 0; slot < inventory.size(); slot++) {
+                if (except != null && except.bus == bus && except.slot == slot) continue;
+                ItemStack held = inventory.getStackInSlot(slot);
+                if (!ItemStacks.isEmpty(held) && held.getItem() == pattern.getItem()
+                    && held.getItemDamage() == pattern.getItemDamage()
+                    && ItemStack.areItemStackTagsEqual(held, pattern)) return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -471,9 +585,78 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
         return refunded;
     }
 
+    // ---- Client viewport. The client owns the visible row; the server only follows it to refill the window. ----
+    private int viewOffset = -1, requestedOffset = -1;
+    private long lastRequest;
+    // Decoded stacks by token. A token always names the same immutable pattern, so its stacks never go stale, and
+    // reusing the same ItemStack lets per-identity render caches hit while scrolling.
+    private final Map<Integer, ItemStack[]> decoded = new java.util.LinkedHashMap<Integer, ItemStack[]>(
+        256,
+        0.75F,
+        true) {
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Integer, ItemStack[]> eldest) {
+            return size() > 1024;
+        }
+    };
+
+    public int maxOffset() {
+        return Math.max(0, state().getInt("rows") - 6);
+    }
+
+    /** The first visible row, as the client currently shows it. */
+    public int viewOffset() {
+        if (viewOffset < 0) viewOffset = requestedOffset = state().getInt("offset");
+        return Math.max(0, Math.min(maxOffset(), viewOffset));
+    }
+
+    /** Moves the client viewport at once; the server window follows through {@link #flushViewport()}. */
+    public void scrollTo(int row) {
+        viewOffset = Math.max(0, Math.min(maxOffset(), row));
+        flushViewport();
+    }
+
+    /** Sends the newest viewport row, at most once per {@link #VIEWPORT_REQUEST_MS}. Called every client tick. */
+    public void flushViewport() {
+        if (viewOffset < 0 || viewOffset == requestedOffset) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRequest < VIEWPORT_REQUEST_MS) return;
+        lastRequest = now;
+        requestedOffset = viewOffset;
+        action(0, viewOffset);
+    }
+
+    /** Entry for a visible cell (0..53), or an empty tag when the window does not cover it yet. */
     public CompoundTag entry(int index) {
-        var page = state().getList("page", 10);
-        return index < page.size() ? page.getCompound(index) : new CompoundTag();
+        var snapshot = state();
+        var page = snapshot.getList("page", 10);
+        int local = viewOffset() * 9 + index - snapshot.getInt("pageStart");
+        return local >= 0 && local < page.size() ? page.getCompound(local) : new CompoundTag();
+    }
+
+    private ItemStack[] decoded(CompoundTag entry) {
+        int token = entry.getInt("token");
+        if (token == 0) return null;
+        var stacks = decoded.get(token);
+        if (stacks == null) {
+            stacks = new ItemStack[] { ItemStacks.parseOptional(RegistryAccess.EMPTY, entry.getCompound("display")),
+                ItemStacks.parseOptional(RegistryAccess.EMPTY, entry.getCompound("stack")) };
+            decoded.put(token, stacks);
+        }
+        return stacks;
+    }
+
+    /** Primary product shown in a visible cell. */
+    public ItemStack display(int index) {
+        var stacks = decoded(entry(index));
+        return stacks == null ? null : stacks[0];
+    }
+
+    /** The physical pattern in a visible cell. */
+    public ItemStack pattern(int index) {
+        var stacks = decoded(entry(index));
+        return stacks == null ? null : stacks[1];
     }
 
     private static final class Sorted {
@@ -492,12 +675,24 @@ public final class NativePatternInterfaceSession extends NativeSnapshotSession {
         final int token, slot;
         final ECOCraftingPatternBusBlockEntity bus;
         final ItemStack expected;
+        // AE2 decodes a pattern (crafting ones run a recipe search) on every getPatternForItem call. expected is a
+        // private immutable copy and a slot change creates a new Target, so decode it once.
+        private ItemStack display;
+        private boolean displayResolved;
 
         Target(int token, ECOCraftingPatternBusBlockEntity bus, int slot, ItemStack expected) {
             this.token = token;
             this.bus = bus;
             this.slot = slot;
             this.expected = expected;
+        }
+
+        ItemStack display(NativePatternInterfaceSession session) {
+            if (!displayResolved) {
+                display = session.displayStack(expected);
+                displayResolved = true;
+            }
+            return display;
         }
     }
 }

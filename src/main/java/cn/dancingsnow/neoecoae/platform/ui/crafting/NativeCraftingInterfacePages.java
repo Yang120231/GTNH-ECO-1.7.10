@@ -21,7 +21,6 @@ import cn.dancingsnow.neoecoae.blocks.entity.ECOMachineInterfaceBlockEntity;
 import cn.dancingsnow.neoecoae.platform.minecraft.BlockPos;
 import cn.dancingsnow.neoecoae.platform.minecraft.Component;
 import cn.dancingsnow.neoecoae.platform.minecraft.ItemStacks;
-import cn.dancingsnow.neoecoae.platform.minecraft.RegistryAccess;
 import cn.dancingsnow.neoecoae.platform.ui.NativeHostSideBar;
 import cn.dancingsnow.neoecoae.platform.ui.NativePageLayout;
 import cn.dancingsnow.neoecoae.platform.ui.NativeText;
@@ -99,9 +98,7 @@ public final class NativeCraftingInterfacePages {
                     return new NativeText(() -> {
                         if (recent.showing()) return result(session).get(0);
                         int rows = session.state()
-                            .getInt("rows"),
-                            offset = session.state()
-                                .getInt("offset");
+                            .getInt("rows"), offset = session.viewOffset();
                         return rows == 0 ? Component.translatable(
                             session.state()
                                 .getInt("searchProbe") != 0 ? "gui.neoecoae.crafting_interface.preview.searching"
@@ -115,7 +112,14 @@ public final class NativeCraftingInterfacePages {
                 case "transfer_progress":
                     return new Widget<>();
                 case "player_inventory":
-                    return NativePageLayout.playerInventory();
+                    // Shift click a pattern in the inventory to put it into the first free bus slot.
+                    return com.cleanroommc.modularui.widgets.SlotGroupWidget.playerInventory(
+                        (index,
+                            slot) -> new cn.dancingsnow.neoecoae.platform.ui.NativeQuickMoveSlot(
+                                stack -> stack != null
+                                    && stack.getItem() instanceof appeng.api.implementations.ICraftingPatternItem,
+                                () -> session.action(NativePatternInterfaceSession.ACTION_QUICK_MOVE, index))
+                                    .background(IDrawable.EMPTY));
                 default:
                     throw new IllegalArgumentException("Unknown pattern manager node " + node);
             }
@@ -218,7 +222,10 @@ public final class NativeCraftingInterfacePages {
 
         Preview(NativePatternInterfaceSession session) {
             background(IDrawable.EMPTY).disableHoverBackground();
-            onUpdateListener(widget -> session.matchClientSearch());
+            onUpdateListener(widget -> {
+                session.matchClientSearch();
+                session.flushViewport();
+            });
         }
 
         @Override
@@ -291,22 +298,29 @@ public final class NativeCraftingInterfacePages {
             background(IDrawable.EMPTY);
             hoverBackground(IDrawable.EMPTY);
             onMousePressed(button -> {
+                if (button != 0 && button != 1) return false;
                 int token = session.entry(index)
                     .getInt("token");
-                if (token == 0 || button != 0 && button != 1) return false;
+                var cursor = net.minecraft.client.Minecraft.getMinecraft().thePlayer.inventory.getItemStack();
+                if (!ItemStacks.isEmpty(cursor)) {
+                    // Holding a pattern: right click swaps it with this cell, left click fills this cell when empty
+                    // and otherwise the first free slot on any bus.
+                    if (button == 1 && token != 0) session.action(NativePatternInterfaceSession.ACTION_REPLACE, token);
+                    else if (token != 0 && ItemStacks.isEmpty(session.pattern(index))) session.action(1, token);
+                    else session.action(NativePatternInterfaceSession.ACTION_INSERT_CARRIED, 0);
+                    return true;
+                }
+                if (token == 0) return false;
                 session.action(Interactable.hasShiftDown() ? 2 : 1, token);
                 return true;
             });
             onMouseScrolled((direction, amount) -> {
-                session.action(
-                    0,
-                    session.state()
-                        .getInt("offset") + (direction.modifier > 0 ? -1 : 1));
+                session.scrollTo(session.viewOffset() + (direction.modifier > 0 ? -1 : 1));
                 return true;
             });
             tooltipDynamic(lines -> {
                 var entry = session.entry(index);
-                var stack = ItemStacks.parseOptional(RegistryAccess.EMPTY, entry.getCompound("stack"));
+                var stack = session.pattern(index);
                 if (!ItemStacks.isEmpty(stack)) lines.addFromItem(stack);
                 if (entry.getInt("token") != 0) {
                     var source = BlockPos.of(entry.getLong("bus"));
@@ -321,17 +335,29 @@ public final class NativeCraftingInterfacePages {
                             .getString());
                 }
             });
-            onUpdateListener(widget -> widget.markTooltipDirty());
+            // Rebuilding an encoded pattern's tooltip decodes the pattern; only do it when the page actually changed.
+            onUpdateListener(widget -> {
+                // Rebuild when the cell shows another pattern; item tooltips may also expand while Shift is held.
+                var shown = session.pattern(index);
+                boolean shift = Interactable.hasShiftDown();
+                if (shown != tooltipSnapshot || shift != tooltipShift) {
+                    tooltipSnapshot = shown;
+                    tooltipShift = shift;
+                    widget.markTooltipDirty();
+                }
+            });
         }
+
+        private Object tooltipSnapshot;
+        private boolean tooltipShift;
 
         @Override
         @SideOnly(Side.CLIENT)
         public void draw(ModularGuiContext context, WidgetThemeEntry<?> theme) {
-            var entry = session.entry(index);
-            if (entry.getInt("token") == 0) return;
-            var stack = ItemStacks.parseOptional(RegistryAccess.EMPTY, entry.getCompound("display"));
-            if (!ItemStacks.isEmpty(stack)) NativeUiDraw.item(stack, 1, 1, context.getCurrentDrawingZ());
-            if (!ItemStacks.isEmpty(stack) && session.state()
+            var stack = session.display(index);
+            if (ItemStacks.isEmpty(stack)) return;
+            NativeUiDraw.item(stack, 1, 1, context.getCurrentDrawingZ());
+            if (session.state()
                 .getBoolean("searching")) {
                 GuiDraw.drawRect(0, 0, CELL, 1, 0xffffd95a);
                 GuiDraw.drawRect(0, CELL - 1, CELL, 1, 0xffffd95a);
@@ -352,45 +378,28 @@ public final class NativeCraftingInterfacePages {
             background(NativePageLayout.texture("neoecoae:textures/guis/pattern_manager.png", 178, 31, 6, 108, 1, 1));
             NativeUiStyle.plainHover(this);
             onMouseScrolled((direction, amount) -> {
-                session.action(
-                    0,
-                    session.state()
-                        .getInt("offset") + (direction.modifier > 0 ? -1 : 1));
+                session.scrollTo(session.viewOffset() + (direction.modifier > 0 ? -1 : 1));
                 return true;
             });
         }
 
         private void drag() {
-            int max = Math.max(
-                0,
-                session.state()
-                    .getInt("rows") - ROWS);
-            if (max > 0) session.action(
-                0,
-                Math.max(
-                    0,
-                    Math.min(
-                        max,
-                        dragStartOffset + Math.round((getContext().getMouseY() - dragStartY) * max / THUMB_TRAVEL))));
+            int max = session.maxOffset();
+            if (max > 0) session
+                .scrollTo(dragStartOffset + Math.round((getContext().getMouseY() - dragStartY) * max / THUMB_TRAVEL));
         }
 
         @Override
         public Result onMousePressed(int button) {
-            int max = Math.max(
-                0,
-                session.state()
-                    .getInt("rows") - ROWS);
+            int max = session.maxOffset();
             if (button != 0 || max == 0) return Result.IGNORE;
             float mouseY = getContext().getMouseY() - 1;
-            dragStartOffset = Math.min(
-                max,
-                session.state()
-                    .getInt("offset"));
+            dragStartOffset = session.viewOffset();
             int thumbY = dragStartOffset * THUMB_TRAVEL / max;
             if (mouseY < thumbY || mouseY >= thumbY + THUMB_HEIGHT) {
                 dragStartOffset = Math
                     .max(0, Math.min(max, Math.round((mouseY - THUMB_HEIGHT / 2f) * max / THUMB_TRAVEL)));
-                session.action(0, dragStartOffset);
+                session.scrollTo(dragStartOffset);
             }
             // Use the initial row plus pointer displacement, avoiding rounding jumps on long lists.
             dragStartY = getContext().getMouseY();
@@ -405,17 +414,8 @@ public final class NativeCraftingInterfacePages {
         @Override
         @SideOnly(Side.CLIENT)
         public void draw(ModularGuiContext context, WidgetThemeEntry<?> theme) {
-            int max = Math.max(
-                0,
-                session.state()
-                    .getInt("rows") - ROWS);
-            int y = max == 0 ? 1
-                : 1 + Math.min(
-                    max,
-                    session.state()
-                        .getInt("offset"))
-                    * THUMB_TRAVEL
-                    / max;
+            int max = session.maxOffset();
+            int y = max == 0 ? 1 : 1 + session.viewOffset() * THUMB_TRAVEL / max;
             NativeUiDraw.sprite(
                 "neoecoae:textures/gui/vendor/ae2/sprites/big_scroller" + (max == 0 ? "_disabled" : "") + ".png",
                 0,
