@@ -1142,6 +1142,7 @@ neoecoae.configuration.ecoFastPathCacheSize=Fast Path Cache Size
 neoecoae.configuration.ecoFastPathCacheSize.tooltip=Maximum recipe entries kept in each ECO fast path cache.
 neoecoae.configuration.ecoPlanningMaxMemoryMiB=ECO Planning Memory Budget (MiB)
 neoecoae.configuration.ecoPlanningMaxMemoryMiB.tooltip=Estimated retained memory budget in MiB for cycle matrices and search states.\nExceeding the budget leaves the result unresolved.
+neoecoae.configuration.ecoPlanningStageDebug=Log ECO planning stage timings
 neoecoae.configuration.ecoPlanningMaxMillis=ECO Planning Time Budget (ms)
 neoecoae.configuration.ecoPlanningMaxMillis.tooltip=Shared cooperative time budget in milliseconds for one ECO planning session, including routes, startup seeds and craft-less probes.\nExceeding the budget leaves the result unresolved.
 neoecoae.configuration.ecoPlanningMaxWork=ECO Planning Work Budget

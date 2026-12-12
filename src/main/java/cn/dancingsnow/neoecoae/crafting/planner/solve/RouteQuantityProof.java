@@ -9,6 +9,7 @@ import org.jetbrains.annotations.Nullable;
 
 import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOCancellation;
+import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningBudget;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledNetwork;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
@@ -40,6 +41,16 @@ final class RouteQuantityProof {
         return model == null ? null : new Prepared(model, inventory, cancellation);
     }
 
+    static @Nullable Prepared prepareBounded(CompiledNetwork network, PlannerInventorySnapshot inventory,
+        ECOPlanningBudget budget) throws InterruptedException {
+        try {
+            return prepare(network, inventory, budget.slice(200_000L, 50_000_000L));
+        } catch (ECOPlanningBudget.Exhausted unknown) {
+            budget.checkpoint();
+            return null;
+        }
+    }
+
     /** Invocation-local immutable stock and structure; never reuses another order's numeric proof. */
     static final class Prepared {
 
@@ -55,13 +66,16 @@ final class RouteQuantityProof {
             throws InterruptedException {
             this.model = model;
             this.inventory = inventory;
-            this.stock = new Object2ObjectOpenHashMap<>(
-                inventory.amounts()
-                    .size());
-            for (var entry : inventory.toKeyCounter()) {
+            this.stock = new Object2ObjectOpenHashMap<>(model.keys.size());
+            for (AEKey key : model.keys) {
                 cancellation.checkpoint();
-                if (entry.getLongValue() > 0) stock.put(entry.getKey(), BigInteger.valueOf(entry.getLongValue()));
+                var amount = inventory.amountOf(key);
+                if (amount.signum() > 0) stock.put(key, amount.toBigInteger());
             }
+        }
+
+        boolean goalUnreachable(ECOCancellation cancellation) throws InterruptedException {
+            return RouteAvailabilityProof.goalUnreachable(model, inventory, cancellation);
         }
 
         boolean rejectsBranch(long requested, Map<AEKey, Integer> choices, Set<AEKey> fixed,
@@ -86,6 +100,23 @@ final class RouteQuantityProof {
 
         @Nullable
         PlannerAmount insufficientOutput(long requested, Map<AEKey, Integer> choices, Set<AEKey> fixed,
+            ECOCancellation cancellation) throws InterruptedException {
+            if (!(cancellation instanceof ECOPlanningBudget budget))
+                return propagate(requested, choices, fixed, cancellation);
+            boolean global = fixed.isEmpty();
+            try {
+                return propagate(
+                    requested,
+                    choices,
+                    fixed,
+                    budget.slice(global ? 200_000L : 25_000L, global ? 50_000_000L : 10_000_000L));
+            } catch (ECOPlanningBudget.Exhausted unknown) {
+                budget.checkpoint();
+                return null;
+            }
+        }
+
+        private @Nullable PlannerAmount propagate(long requested, Map<AEKey, Integer> choices, Set<AEKey> fixed,
             ECOCancellation cancellation) throws InterruptedException {
             if (requested <= 0) return null;
             Map<AEKey, BigInteger> finite = new Object2ObjectOpenHashMap<>(model.keys.size());

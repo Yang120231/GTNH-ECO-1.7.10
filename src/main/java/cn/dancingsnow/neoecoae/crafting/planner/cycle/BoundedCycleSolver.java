@@ -223,7 +223,7 @@ public final class BoundedCycleSolver implements CycleSolver {
         if (growth != null) return growth;
 
         boolean recipeCircuits = supportsRecipeCircuits(model);
-        if (recipeCircuits) {
+        if (recipeCircuits && canStart(model, null)) {
             CycleSolveResult repeated = repeatableGrowthWitness(model, cancellation, memory);
             if (repeated != null) return repeated;
         }
@@ -655,6 +655,22 @@ public final class BoundedCycleSolver implements CycleSolver {
         return count.compareTo(run.exactCount()) < 0 ? count : PlannerAmount.ZERO;
     }
 
+    private static boolean canStart(Model model, @Nullable PlannerAmount[] counts) {
+        for (int transition = 0; transition < model.transitionCount(); transition++) {
+            if (counts != null && counts[transition].isZero()) continue;
+            if (enabled(model, transition, null)) return true;
+        }
+        return false;
+    }
+
+    private static boolean enabled(Model model, int transition, @Nullable boolean[] reachable) {
+        for (int key : model.metadata[transition].consumedInternalKeys) {
+            if (reachable != null && reachable[key]) continue;
+            if (model.stock[key].compareTo(model.cons[transition][key]) < 0) return false;
+        }
+        return true;
+    }
+
     /**
      * Proves a startup deadlock without searching. Places that are empty, cannot be imported, and are refilled only
      * by patterns that consume from them stay empty forever (an empty siphon), so those patterns never fire. Typical
@@ -666,8 +682,7 @@ public final class BoundedCycleSolver implements CycleSolver {
         CycleMemoryBudget memory) throws InterruptedException {
         int keys = model.keyCount();
         int transitions = model.transitionCount();
-        boolean[] empty = new boolean[keys];
-        for (int k = 0; k < keys; k++) empty[k] = !model.suppliable[k] && model.stock[k].signum() <= 0;
+        boolean[] reachable = model.suppliable.clone();
         // Fixpoint: a pattern whose internal inputs can all be filled may fire and fill its outputs.
         boolean[] live = new boolean[transitions];
         boolean changed = true;
@@ -676,12 +691,10 @@ public final class BoundedCycleSolver implements CycleSolver {
             for (int t = 0; t < transitions; t++) {
                 cancellation.checkpoint();
                 if (live[t]) continue;
-                boolean enabled = true;
-                for (int k : model.metadata[t].consumedInternalKeys) enabled &= !empty[k];
-                if (!enabled) continue;
+                if (!enabled(model, t, reachable)) continue;
                 live[t] = true;
                 changed = true;
-                for (int k = 0; k < keys; k++) if (model.prod[t][k].signum() > 0) empty[k] = false;
+                for (int k = 0; k < keys; k++) if (model.prod[t][k].signum() > 0) reachable[k] = true;
             }
         }
         boolean anyDead = false;
@@ -689,7 +702,8 @@ public final class BoundedCycleSolver implements CycleSolver {
         if (!anyDead) return null;
 
         boolean proven = false;
-        for (int k = 0; k < keys && !proven; k++) proven = empty[k] && model.required[k].signum() > 0;
+        for (int k = 0; k < keys && !proven; k++)
+            proven = !reachable[k] && model.required[k].compareTo(model.stock[k]) > 0;
         if (!proven && recipeCircuits) {
             // Every real run fires live patterns only, so their material balance must still reach the target.
             PlannerAmount[][] cons = new PlannerAmount[transitions][];
@@ -720,13 +734,14 @@ public final class BoundedCycleSolver implements CycleSolver {
         for (int t = 0; t < transitions; t++) {
             if (live[t]) continue;
             for (int k : model.metadata[t].consumedInternalKeys) {
-                if (empty[k]) blocking[k] = blocking[k].max(model.cons[t][k]);
+                if (!reachable[k]) blocking[k] = blocking[k].max(model.cons[t][k].subtract(model.stock[k]));
             }
         }
         diagnostics.add(
             new CycleSolveDiagnostic(
                 CycleSolveDiagnostic.Code.EMPTY_SIPHON_DEADLOCK,
-                "Cannot start: " + describe(model, blocking) + " is empty and only produced by patterns that need it"));
+                "Cannot start: insufficient initial stock for dependent patterns; deficits="
+                    + describe(model, blocking)));
         if (equation != null && equation.status() == CycleSolveStatus.INSUFFICIENT_EXTERNAL_INPUT
             && !equation.seedShortfall()
                 .isEmpty()) {
@@ -976,7 +991,7 @@ public final class BoundedCycleSolver implements CycleSolver {
             start[index] = start[index].max(entry.getValue());
         }
         var diagnostics = new ArrayList<CycleSolveDiagnostic>();
-        if (!materialReport && !Arrays.equals(start, model.stock)) {
+        if (!materialReport && !Arrays.equals(start, model.stock) && canStart(model, balance.counts())) {
             // The cheap order is a proposal. Solve startup for the same counts before a shortage forces
             // general marking search; independent working-material groups need not be searched together.
             long beforeStartup = memory.retainedBytes();
@@ -1634,14 +1649,14 @@ public final class BoundedCycleSolver implements CycleSolver {
     public record CircuitSummary(PlannerAmount[] required, PlannerAmount[] delta, PlannerAmount[] produced,
         PlannerAmount[] counts) {
 
+        public static CircuitSummary empty(int keys, int transitions) {
+            return new CircuitSummary(zeroes(keys), zeroes(keys), zeroes(keys), zeroes(transitions));
+        }
+
         /** Shared with the report projection: summarize a fixed run, without searching or changing its order. */
         public static CircuitSummary run(PlannerAmount[] consumed, PlannerAmount[] produced, int transitions,
             int transition, PlannerAmount count) {
-            CircuitSummary result = new CircuitSummary(
-                zeroes(consumed.length),
-                zeroes(consumed.length),
-                zeroes(consumed.length),
-                zeroes(transitions));
+            CircuitSummary result = empty(consumed.length, transitions);
             for (int key = 0; key < consumed.length; key++) {
                 result.required[key] = batchDeficit(PlannerAmount.ZERO, consumed[key], produced[key], count);
                 result.delta[key] = produced[key].subtract(consumed[key])
@@ -1677,11 +1692,7 @@ public final class BoundedCycleSolver implements CycleSolver {
     }
 
     private static CircuitSummary emptySummary(Model model) {
-        return new CircuitSummary(
-            zeroes(model.keyCount()),
-            zeroes(model.keyCount()),
-            zeroes(model.keyCount()),
-            zeroes(model.transitionCount()));
+        return CircuitSummary.empty(model.keyCount(), model.transitionCount());
     }
 
     private static boolean dominates(PlannerAmount[] left, PlannerAmount[] right) {

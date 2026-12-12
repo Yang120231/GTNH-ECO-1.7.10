@@ -12,6 +12,7 @@ import org.jetbrains.annotations.Nullable;
 import cn.dancingsnow.neoecoae.crafting.amount.PlannerAmount;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOCancellation;
 import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningBudget;
+import cn.dancingsnow.neoecoae.crafting.planner.ECOPlanningStageLogger;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledInput;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledNetwork;
 import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledPattern;
@@ -433,6 +434,7 @@ public final class ComponentPlanner {
                     additionalOutputTargets(exactRequiredOutputs, stock, network.goal()),
                     floors);
                 if (!solveTargets.isEmpty()) {
+                    long cycleStarted = ECOPlanningStageLogger.start();
                     cycleResult = failures.solve(
                         new CycleSolveRequest(
                             cycle,
@@ -443,6 +445,7 @@ public final class ComponentPlanner {
                             cycleSolveOptions(cycle),
                             JdkCompat.mapOf()),
                         cancellation);
+                    ECOPlanningStageLogger.finish("cycle_solve", cycleStarted);
                     cycleStatus = CyclePlanningStatus.of(cycleResult.status());
                     diagnostic = cycleResult.summary();
                     if (cycleStatus == CyclePlanningStatus.UNREPRESENTABLE) amountUnrepresentable = true;
@@ -470,6 +473,7 @@ public final class ComponentPlanner {
                         || !cycleResult.exactStartupCandidates()
                             .isEmpty())) {
                     startupRecoveryAttempted = true;
+                    long recoveryStarted = ECOPlanningStageLogger.start();
                     StartupRecovery recovery = recoverCycleStartup(
                         network,
                         activeCondensation,
@@ -486,6 +490,7 @@ public final class ComponentPlanner {
                         failures,
                         externalDemandPlanner,
                         cancellation);
+                    ECOPlanningStageLogger.finish("seed_recovery", recoveryStarted);
                     cycleResult = recovery.result();
                     cycleStatus = CyclePlanningStatus.of(cycleResult.status());
                     external = recovery.external();
@@ -1125,7 +1130,9 @@ public final class ComponentPlanner {
         };
         // Seeds of self-growing cycles are structural: route choice must not decide whether they survive. Every
         // route and joint model below plans with the stock without them; planned cycles borrow them back.
+        long seedStarted = ECOPlanningStageLogger.start();
         SeedFloors seeds = seedFloors(network, universe.cycles(), snapshot, cyclePlanningEnabled, cancellation);
+        ECOPlanningStageLogger.finish("seed_floors", seedStarted);
         Outcome outcome = planWithRouteFallback(
             network,
             universe,
@@ -1155,6 +1162,7 @@ public final class ComponentPlanner {
         // a recovery for orders that plan does not complete (or a short, optional improvement), never a prefix.
         CycleFailureCache failures = new CycleFailureCache(cycleSolver);
         ExternalDemandPlanner externalDemandPlanner = new ExternalDemandPlanner(acyclicSolver);
+        long preferredStarted = ECOPlanningStageLogger.start();
         Outcome preferred = plan(
             network,
             activeSelection,
@@ -1167,6 +1175,7 @@ public final class ComponentPlanner {
             externalDemandPlanner,
             seeds,
             false);
+        ECOPlanningStageLogger.finish("preferred_route", preferredStarted);
         if (cyclePlanningEnabled && activeSelection.acyclic()
             && !preferred.state()
                 .missingAmounts()
@@ -1258,21 +1267,24 @@ public final class ComponentPlanner {
         }
         try {
             boolean executable = preferred.status() == PlanningStatus.SUCCESS && validator.accept(preferred);
+            if (preferred.state().orderedProducerShortage) return preferred;
             if (executable && (!cancellation.improveCompletedPlans() || !network.multiplePaths())) return preferred;
             // Preserve the completed route's material report if this proof itself exhausts the session.
             // It runs before the heavyweight joint model and whole-route alternatives.
-            if (preferred.status() != PlanningStatus.SUCCESS
-                && RouteAvailabilityProof.goalUnreachable(network, owned, cancellation)) {
-                preferred.trace()
-                    .addDiagnostic(
-                        new PlannerDiagnostic(
-                            PlannerDiagnostic.Code.ROUTE_PROVEN_UNREACHABLE,
-                            "No producer route can start from the current stock, even with quantities and consumption ignored"));
-                return preferred;
-            }
             RouteQuantityProof.Prepared supply = null;
             if (preferred.status() != PlanningStatus.SUCCESS) {
-                supply = RouteQuantityProof.prepare(network, owned, cancellation);
+                long proofStarted = ECOPlanningStageLogger.start();
+                supply = RouteQuantityProof.prepareBounded(network, owned, (ECOPlanningBudget) cancellation);
+                boolean unreachable = supply != null && supply.goalUnreachable(cancellation);
+                ECOPlanningStageLogger.finish("startup_proof", proofStarted);
+                if (unreachable) {
+                    preferred.trace()
+                        .addDiagnostic(
+                            new PlannerDiagnostic(
+                                PlannerDiagnostic.Code.ROUTE_PROVEN_UNREACHABLE,
+                                "No producer route can start even with independent stock per slot and unlimited reachable outputs"));
+                    return preferred;
+                }
                 var bound = supply == null ? null
                     : supply.insufficientOutput(amount, JdkCompat.mapOf(), JdkCompat.setOf(), cancellation);
                 if (bound != null) {
@@ -1307,8 +1319,10 @@ public final class ComponentPlanner {
                 }
             }
             if (maxRouteAttempts == 0) {
+                long jointStarted = ECOPlanningStageLogger.start();
                 Outcome proposal = new JointRouteOptimizer()
                     .optimize(network, snapshot, amount, preferred, cyclePlanningEnabled, cancellation);
+                ECOPlanningStageLogger.finish("joint_route", jointStarted);
                 if (proposal != preferred && proposal.status() == PlanningStatus.SUCCESS
                     && validator.accept(proposal)) {
                     preferred = proposal;
@@ -1349,6 +1363,20 @@ public final class ComponentPlanner {
                         "stage=alternative_routes " + exhausted.getMessage()
                             + "; retaining the completed route's material report"));
             return incompleteSearch(preferred);
+        } catch (RuntimeException failure) {
+            if ((preferred.status() != PlanningStatus.MISSING_ITEMS
+                && preferred.status() != PlanningStatus.PLANNED_BUT_AMOUNT_UNREPRESENTABLE) || preferred.state()
+                    .missingAmounts()
+                    .isEmpty())
+                throw failure;
+            cancellation.checkpoint();
+            preferred.trace()
+                .addDiagnostic(
+                    new PlannerDiagnostic(
+                        PlannerDiagnostic.Code.INTERNAL_ERROR,
+                        "Alternative route search failed: " + failure.getClass()
+                            .getSimpleName() + "; retaining the completed material report"));
+            return preferred;
         }
     }
 
@@ -1383,6 +1411,7 @@ public final class ComponentPlanner {
             network,
             baseline,
             (choices, fixed, check) -> supply != null && supply.rejectsBranch(amount, choices, fixed, check));
+        long routesStarted = ECOPlanningStageLogger.start();
         int attempts = 1;
         boolean success = false;
         ECOPlanTrace resultTrace = preferred.trace();
@@ -1399,6 +1428,7 @@ public final class ComponentPlanner {
                     return incompleteSearch(preferred);
                 }
                 attempts++;
+                long attemptStarted = ECOPlanningStageLogger.start();
                 ActiveRouteSelector.Selection candidate = activeRouteSelector
                     .selectWithChoices(universe.source(), choices, cancellation);
                 // An upstream change may remove or reduce a cycle demand, or free reserved seed.
@@ -1415,6 +1445,7 @@ public final class ComponentPlanner {
                     externalDemandPlanner,
                     seeds,
                     true);
+                ECOPlanningStageLogger.finish("route_attempt", attemptStarted);
                 if (alternative.status() == PlanningStatus.SUCCESS
                     && (!executable || betterRoute(alternative, preferred))
                     && validator.accept(alternative)) {
@@ -1434,6 +1465,7 @@ public final class ComponentPlanner {
                         exhausted.getMessage() + "; retaining the completed route"));
             return incompleteSearch(preferred);
         } finally {
+            ECOPlanningStageLogger.finish("alternative_routes", routesStarted);
             if (routes.prunedBranches() > 0) resultTrace.addDiagnostic(
                 new PlannerDiagnostic(
                     PlannerDiagnostic.Code.ROUTE_BRANCH_PRUNED,

@@ -33,11 +33,6 @@ final class OptimisticSupplyModel {
     @com.github.bsideup.jabel.Desugar
     record InputGroup(List<Alternative> alternatives, BigInteger multiplier) {
 
-        boolean available(Set<AEKey> stock) {
-            return alternatives.isEmpty() || alternatives.stream()
-                .anyMatch(a -> stock.contains(a.key()));
-        }
-
         @Nullable
         BigInteger firings(Map<AEKey, BigInteger> finite, ECOCancellation cancellation) throws InterruptedException {
             if (alternatives.isEmpty()) return null;

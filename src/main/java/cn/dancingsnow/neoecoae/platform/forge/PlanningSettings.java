@@ -124,6 +124,11 @@ public final class PlanningSettings {
         @Config.DefaultBoolean(false)
         public static boolean ecoCraftSubmissionDebug;
 
+        @Config.Comment("Log ECO planning stage timings and route search counters per calculation")
+        @Config.DefaultBoolean(false)
+        @Config.LangKey("neoecoae.configuration.ecoPlanningStageDebug")
+        public static boolean ecoPlanningStageDebug;
+
         @Config.Comment("Shared planning session time budget in milliseconds")
         @Config.DefaultInt(120_000)
         @Config.RangeInt(min = 1, max = 600_000)

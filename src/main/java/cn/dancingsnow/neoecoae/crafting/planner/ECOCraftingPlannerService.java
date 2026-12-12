@@ -86,6 +86,15 @@ public final class ECOCraftingPlannerService {
 
         public ECOPlanningResult plan(long amount, boolean simulation, ECOCancellation cancellation)
             throws InterruptedException {
+            try (var log = ECOPlanningStageLogger.open(goal, amount)) {
+                var result = calculate(amount, simulation, cancellation);
+                if (log != null) log.result(result.status());
+                return result;
+            }
+        }
+
+        private ECOPlanningResult calculate(long amount, boolean simulation, ECOCancellation cancellation)
+            throws InterruptedException {
             ECOCancellation callerCancellation = cancellation;
             synchronized (initializationLock) {
                 if (planningBudget == null) planningBudget = new ECOPlanningBudget(ECOCancellation.NONE);
@@ -109,8 +118,11 @@ public final class ECOCraftingPlannerService {
             ECOPlanningResult[] accepted = { null };
             String budgetStage = "structural_initialization";
             try {
+                long compileStarted = ECOPlanningStageLogger.start();
                 ensureCompiled(cancellation);
+                ECOPlanningStageLogger.finish("compile", compileStarted);
                 ComponentPlanner.Outcome solved;
+                long solveStarted = ECOPlanningStageLogger.start();
                 if (ordinaryRoute != null) {
                     budgetStage = "ordinary_dag";
                     solved = componentPlanner
@@ -148,6 +160,7 @@ public final class ECOCraftingPlannerService {
                             return true;
                         });
                 }
+                ECOPlanningStageLogger.finish(budgetStage, solveStarted);
                 callerCancellation.checkpoint();
                 ECOPlanningResult result = accepted[0] != null ? accepted[0]
                     : buildResult(solved, amount, simulation, startedNanos, callerCancellation);

@@ -1,13 +1,13 @@
 package cn.dancingsnow.neoecoae.crafting.planner.solve;
 
-import java.util.HashSet;
-import java.util.Set;
+import java.math.BigInteger;
+import java.util.HashMap;
+import java.util.Map;
 
 import cn.dancingsnow.neoecoae.crafting.planner.ECOCancellation;
-import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledNetwork;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 
-/** Presence-only overapproximation: a negative answer proves impossibility, a positive one proves nothing. */
+/** First-firing overapproximation: a negative answer proves impossibility, a positive one proves nothing. */
 final class RouteAvailabilityProof {
 
     private RouteAvailabilityProof() {}
@@ -15,22 +15,20 @@ final class RouteAvailabilityProof {
     @com.github.bsideup.jabel.Desugar
     private record Slot(int recipe, int input) {}
 
-    static boolean goalUnreachable(CompiledNetwork network, PlannerInventorySnapshot stock,
+    static boolean goalUnreachable(OptimisticSupplyModel model, PlannerInventorySnapshot stock,
         ECOCancellation cancellation) throws InterruptedException {
-        OptimisticSupplyModel model = OptimisticSupplyModel.compile(network, cancellation);
-        if (model == null) return false;
-        Set<AEKey> available = new HashSet<>(model.emitted);
-        for (var entry : stock.amounts()
-            .entrySet()) {
+        Map<AEKey, BigInteger> finite = new HashMap<>();
+        for (AEKey key : model.keys) {
             cancellation.checkpoint();
-            if (entry.getValue()
-                .signum() > 0) available.add(entry.getKey());
+            if (!model.emitted.contains(key) && !stock.isUnbounded(key)) {
+                finite.put(
+                    key,
+                    stock.amountOf(key)
+                        .toBigInteger());
+            }
         }
-        for (AEKey key : stock.unboundedKeys()) {
-            cancellation.checkpoint();
-            available.add(key);
-        }
-        if (available.contains(network.goal())) return false;
+        if (!finite.containsKey(model.goal) || finite.get(model.goal)
+            .signum() > 0) return false;
         int[] missing = new int[model.recipes.size()];
         boolean[][] satisfied = new boolean[model.recipes.size()][];
         var waiting = new java.util.HashMap<AEKey, java.util.List<Slot>>();
@@ -44,7 +42,8 @@ final class RouteAvailabilityProof {
                 cancellation.checkpoint();
                 var input = recipe.inputs()
                     .get(i);
-                if (input.available(available)) satisfied[r][i] = true;
+                var firings = input.firings(finite, cancellation);
+                if (firings == null || firings.signum() > 0) satisfied[r][i] = true;
                 else {
                     missing[r]++;
                     for (var alternative : input.alternatives())
@@ -59,8 +58,8 @@ final class RouteAvailabilityProof {
             for (AEKey output : model.recipes.get(ready.removeFirst())
                 .outputs()
                 .keySet()) {
-                if (!available.add(output)) continue;
-                if (output.equals(network.goal())) return false;
+                if (finite.remove(output) == null) continue;
+                if (output.equals(model.goal)) return false;
                 for (Slot slot : waiting
                     .getOrDefault(output, cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.<Slot>listOf())) {
                     if (satisfied[slot.recipe()][slot.input()]) continue;
