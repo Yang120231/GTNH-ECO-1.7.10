@@ -33,7 +33,7 @@ import cn.dancingsnow.neoecoae.platform.gt.NativeGregTech;
  * <p>
  * Any medium is treated with AE2's own contract: {@code pushPattern} returning true owns the whole table it was given.
  * A linear processing pattern is therefore pushed as one table carrying {@code copies} times its inputs, and the
- * copy count is learned per medium and pattern by {@link Ramp}: a fully taken push doubles, a refused one halves, an
+ * copy count is learned per medium and pattern by {@link Ramp}: a direct refusal starts capacity discovery, an
  * occupied target is retried next tick. No class names or registrations are involved; only live safety checks
  * (blocking mode, crafting lock, pattern optimization, single-copy targets) keep a medium at one copy.
  * </p>
@@ -41,7 +41,7 @@ import cn.dancingsnow.neoecoae.platform.gt.NativeGregTech;
 public final class ECONativeBatchDispatch {
 
     /** Largest number of pattern copies carried by one push. */
-    public static final long MAX_COPIES = 16_384L;
+    public static final long MAX_COPIES = Integer.MAX_VALUE;
     /** Delay before a medium that refused a single copy is offered a batch again. */
     public static final long PROBE_INTERVAL_TICKS = 2L;
 
@@ -85,20 +85,6 @@ public final class ECONativeBatchDispatch {
         synchronized (RAMPS) {
             return RAMPS.computeIfAbsent(medium, ignored -> new WeakHashMap<>())
                 .computeIfAbsent(pattern, ignored -> new Ramp());
-        }
-    }
-
-    /**
-     * Whether the medium declares, through AE2's pattern optimization switch, that it takes multiplied processing
-     * patterns. Such a medium is offered the whole remaining batch at once; only a refusal makes it probe. AE2
-     * interfaces forward into a neighbour of unknown capacity, so they keep probing.
-     */
-    public static boolean declaresScaledPatterns(ICraftingMedium medium) {
-        if (!(medium instanceof IInterfaceViewable viewable) || medium instanceof DualityInterface) return false;
-        try {
-            return viewable.allowsPatternOptimization();
-        } catch (RuntimeException | LinkageError unavailable) {
-            return false;
         }
     }
 
@@ -361,27 +347,28 @@ public final class ECONativeBatchDispatch {
      * one tick: {@link #begin}, then {@link #offer}/{@link #record} per push until record returns false.
      *
      * <p>
-     * A fully taken push doubles the next offer (up to {@link #MAX_COPIES}); a refused push halves it and pauses
-     * growth for {@link #PROBE_INTERVAL_TICKS}; an occupied target, or one whose send buffer is not empty yet, keeps
-     * the size and is retried next tick.
+     * Direct media start at the whole safe remainder. Forwarding interfaces start small because a successful
+     * handoff can still leave material buffered. Only a fresh visit can establish an upper capacity bound.
      * </p>
      */
     public static final class Ramp {
 
-        private long size = 1L;
+        private static final long INTERFACE_LIMIT = 16_384L;
+        private static final long INITIAL_DELAY = 20L;
+        private long size;
+        private long ceiling;
+        private long rejected;
+        private long delay = INITIAL_DELAY;
         private long nextDispatchTick = Long.MIN_VALUE;
         private long nextFallbackTick = Long.MIN_VALUE;
         private long nextGrowTick = Long.MIN_VALUE;
         private long next = 1L;
         private long owned;
-        private boolean growing;
-        private boolean direct;
-        /** A size refusal was seen: grow from the learned size instead of offering everything again. */
-        private boolean limited;
+        private boolean probing;
 
         /** Learned copies per push. */
         public long size() {
-            return size;
+            return Math.max(1L, size);
         }
 
         /** Whether a batch may be offered this tick. */
@@ -412,47 +399,51 @@ public final class ECONativeBatchDispatch {
             nextDispatchTick = Math.max(nextDispatchTick, tick + 1);
         }
 
-        /** Starts a visit; returns the first offer size, or 0 when this medium must wait. */
-        public long begin(long tick) {
-            return begin(tick, false);
-        }
-
-        /**
-         * Starts a visit. A medium that {@linkplain #declaresScaledPatterns declares} multiplied patterns is offered
-         * {@link #MAX_COPIES} straight away (the caller still bounds it by what remains). Once it refuses a size it
-         * is treated like any other medium: halve, then double again from the learned size.
-         */
-        public long begin(long tick, boolean declared) {
+        public long begin(long tick, ICraftingMedium medium) {
             owned = 0L;
-            growing = tick >= nextGrowTick;
-            direct = declared && growing && !limited;
-            next = Math.min(direct ? MAX_COPIES : size, MAX_COPIES);
+            boolean forwarding = medium instanceof DualityInterface;
+            ceiling = forwarding ? INTERFACE_LIMIT : MAX_COPIES;
+            probing = tick >= nextGrowTick;
+            if (!probing) next = size();
+            else if (!forwarding && rejected == 0L) next = ceiling;
+            else next = candidate();
             return canDispatch(tick) ? next : 0L;
         }
 
-        /** Size of the next push given what remains to send. */
-        public long offer(long remaining) {
-            return Math.max(1L, Math.min(next, Math.min(remaining, MAX_COPIES)));
+        private long candidate() {
+            if (size == 0L) return 1L;
+            long growth = Math.min(ceiling, size * 4L);
+            if (rejected == 0L || rejected > growth) return growth;
+            if (rejected == size + 1L) return rejected;
+            return (size + rejected) / 2L;
         }
 
-        /**
-         * Learns from one push; returns whether this visit should push again. A full push that cannot grow the size
-         * (capped, limited by what remained, or growth paused) ends the visit so other media get their share.
-         */
+        private void pauseGrowth(long tick) {
+            nextGrowTick = tick + delay;
+            delay = Math.min(320L, delay * 2L);
+        }
+
+        public long offer(long remaining) {
+            return Math.max(1L, Math.min(next, remaining));
+        }
+
         public boolean record(long offered, Visit visit, long tick) {
             switch (visit) {
                 case FULL -> {
                     owned += offered;
-                    size = Math.max(size, offered);
-                    if (!growing || offered != next || next >= MAX_COPIES) return false;
-                    next = Math.min(MAX_COPIES, next * 2L);
+                    if (offered <= size) return false;
+                    size = offered;
+                    delay = INITIAL_DELAY;
+                    if (size >= rejected) rejected = 0L;
+                    if (rejected == size + 1L) pauseGrowth(tick);
+                    if (!probing || offered != next || next >= ceiling || tick < nextGrowTick) return false;
+                    next = candidate();
                     return true;
                 }
                 case BUFFERED -> {
-                    // Taken, but the target could not swallow it yet: keep a size it can.
-                    if (owned == 0L && offered == next) size = Math.max(1L, Math.min(size, offered / 2L));
+                    if (owned == 0L && offered <= size) size = offered / 2L;
                     owned += offered;
-                    nextGrowTick = tick + PROBE_INTERVAL_TICKS;
+                    pauseGrowth(tick);
                     nextDispatchTick = nextFallbackTick = tick + 1;
                     return false;
                 }
@@ -461,27 +452,20 @@ public final class ECONativeBatchDispatch {
                     return false;
                 }
                 default -> {
-                    nextGrowTick = tick + PROBE_INTERVAL_TICKS;
                     // A target filled by earlier pushes of this visit says nothing about their size.
                     if (owned > 0L) {
                         nextDispatchTick = nextFallbackTick = tick + 1;
                         return false;
                     }
-                    // A direct offer is the whole remainder, so its refusal is capacity feedback: halve from it.
-                    if (direct && offered < next) next = offered;
-                    // An offer cut short by stock or power is not the learned size; let the one-copy push try.
-                    if (offered < next) {
-                        nextDispatchTick = tick + 1;
-                        return false;
-                    }
-                    limited = true;
                     if (offered > 1L) {
-                        size = next = Math.max(1L, offered / 2L);
-                        growing = false;
-                        return true; // Halving strictly decreases to one.
+                        if (offered <= size) size = 0L;
+                        rejected = offered;
+                        if (size + 1L == rejected) pauseGrowth(tick);
+                        next = size();
+                        probing = size == 0L;
+                        return true;
                     }
-                    size = 1L;
-                    nextFallbackTick = tick + 1; // This was already an ordinary one-copy refusal.
+                    nextFallbackTick = tick + 1;
                     nextDispatchTick = tick + PROBE_INTERVAL_TICKS;
                     return false;
                 }

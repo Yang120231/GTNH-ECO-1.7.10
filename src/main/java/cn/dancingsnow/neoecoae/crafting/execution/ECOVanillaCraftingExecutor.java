@@ -551,15 +551,14 @@ final class ECOVanillaCraftingExecutor {
     }
 
     /**
-     * One visit of the shared adaptive ramp (the same {@link ECONativeBatchDispatch} ECO-planned jobs use): a fully
-     * taken push doubles, a refused one halves, an occupied target waits a tick. The whole visit costs one native
+     * One visit of the shared adaptive ramp used by ECO-planned jobs. The whole visit costs one native
      * operation, like one native push.
      * Returns the copies the medium now owns.
      */
     private long tryBatchPush(ExecutingCraftingJob job, NativePatternDetails pattern, ICraftingMedium medium,
         ECONativeBatchDispatch.Ramp ramp, long tick, long crafts, IEnergyGrid service, CraftingGridCache cache,
         World world) {
-        if (ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(medium)) == 0L) return 0;
+        if (ramp.begin(tick, medium) == 0L) return 0;
         var details = pattern.nativeDetails();
         var inputs = new ArrayList<KeyCounter>();
         if (!NativePatternDetails.mightHaveEmptyInputs(details)) {

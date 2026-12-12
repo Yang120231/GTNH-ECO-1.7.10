@@ -173,8 +173,7 @@ final class ECOProcessingPatternDispatcher {
         long tick = budget.tick();
         var nativeProvider = (NativeCraftingProvider) provider;
         var ramp = state.ramp(nativeProvider, request.pattern());
-        if (ramp.begin(tick, ECONativeBatchDispatch.declaresScaledPatterns(nativeProvider.nativeMedium())) == 0L)
-            return null;
+        if (ramp.begin(tick, nativeProvider.nativeMedium()) == 0L) return null;
         long transportLimit = nativeProvider.scaledProcessingCopyLimit(request.inputs());
         IPatternDetails cachedExecutionPattern = null;
         long cachedCopies = 0;
