@@ -8,6 +8,7 @@ import appeng.api.storage.data.IAEFluidStack;
 import appeng.api.storage.data.IAEStack;
 import cn.dancingsnow.neoecoae.compat.gtnr.upload.CrossRecipePatternUpload;
 import cn.dancingsnow.neoecoae.compat.gtnr.upload.CrossRecipePatternUpload.MapSupport;
+import cn.dancingsnow.neoecoae.compat.proghatches.upload.ProgrammableHatchUpload;
 import cn.dancingsnow.neoecoae.crafting.upload.MatchResult;
 import cn.dancingsnow.neoecoae.crafting.upload.MatchResult.Level;
 import cn.dancingsnow.neoecoae.crafting.upload.PatternContext;
@@ -101,8 +102,10 @@ public final class GtPatternRoutes implements PatternRouteProbe {
 
     @Override
     public MatchResult match(Object host, PatternContext context, boolean programmable) {
-        if (rejectsFluidInputs(host, context)) return MatchResult.of(Level.INCOMPATIBLE, reasonKey("fluid_input"));
-        List<Route> routes = discovery.find(host);
+        Object input = ProgrammableHatchUpload.routingInput(host);
+        if (input == null) return MatchResult.of(Level.UNVERIFIED, reasonKey("no_controller"));
+        if (rejectsFluidInputs(input, context)) return MatchResult.of(Level.INCOMPATIBLE, reasonKey("fluid_input"));
+        List<Route> routes = discovery.find(input);
         if (routes.isEmpty()) return null;
 
         boolean crossRecipeBuffer = CrossRecipePatternUpload.isBuffer(host);

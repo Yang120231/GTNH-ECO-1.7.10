@@ -14,6 +14,7 @@ import cpw.mods.fml.common.Loader;
 public final class ProgrammableHatchUpload {
 
     private static final String HATCH_CLASS = "reobf.proghatches.gt.metatileentity.PatternDualInputHatch";
+    private static final String MAPPING_CLASS = HATCH_CLASS + "InventoryMappingSlave";
     private static final String INPUT_CLASS = "reobf.proghatches.gt.metatileentity.DualInputHatch";
     private static final String COVER_CLASS = "reobf.proghatches.gt.cover.ProgrammingCover";
     private static final String CIRCUIT_CLASS = "reobf.proghatches.item.ItemProgrammingCircuit";
@@ -24,7 +25,20 @@ public final class ProgrammableHatchUpload {
     private ProgrammableHatchUpload() {}
 
     public static boolean isHatch(Object host) {
-        return isAvailable() && extendsClass(host, HATCH_CLASS);
+        return isAvailable() && (extendsClass(host, HATCH_CLASS) || extendsClass(host, MAPPING_CLASS));
+    }
+
+    /** The ME mapping keeps its own patterns but forwards processing to its current master. */
+    public static Object routingInput(Object host) {
+        if (!isAvailable() || !extendsClass(host, MAPPING_CLASS)) return host;
+        try {
+            Object master = host.getClass()
+                .getMethod("getMaster")
+                .invoke(host);
+            return isProgrammingInput(master) ? master : null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return null;
+        }
     }
 
     /** Ordinary and buffered programming input hatches also program circuits delivered by an ME interface. */
