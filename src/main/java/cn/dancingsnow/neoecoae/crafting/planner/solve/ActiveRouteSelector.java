@@ -177,6 +177,92 @@ public final class ActiveRouteSelector {
             cancellation);
     }
 
+    public Selection selectMaterialRoute(CraftingDependencyGraph universe, ECOCancellation cancellation)
+        throws InterruptedException {
+        return selectMaterialRoute(universe, java.util.Collections.emptyMap(), cancellation);
+    }
+
+    public Selection selectMaterialRoute(CraftingDependencyGraph universe, Map<AEKey, Integer> baseline,
+        ECOCancellation cancellation) throws InterruptedException {
+        var choices = new Object2IntLinkedOpenHashMap<AEKey>(baseline);
+        // A primary loop may have an independent source (e.g. electrolysis). Switch only
+        // affected views. A switch can expose a different loop upstream. Each pass
+        // advances at least one index, so this pass cannot oscillate between producers.
+        while (true) {
+            Selection selected = materialRoute(universe, choices, cancellation);
+            boolean changed = false;
+            for (var cycle : selected.cyclicComponents()) {
+                var members = new ObjectOpenHashSet<>(cycle.members());
+                for (var key : cycle.members()) {
+                    cancellation.checkpoint();
+                    var offered = fastCandidates(universe, key);
+                    for (int i = choices.getInt(key) + 1; i < offered.size(); i++) {
+                        if (offered.get(i)
+                            .inputs()
+                            .stream()
+                            .noneMatch(input -> members.contains(input.key()))) {
+                            choices.put(key, i);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!changed) return selected;
+        }
+    }
+
+    /**
+     * Reclassify only dependencies reached from the goal. Feedback edges may originate
+     * at a returned key, so check the selected view of the pattern, not the edge source.
+     */
+    private Selection materialRoute(CraftingDependencyGraph universe, Map<AEKey, Integer> choices,
+        ECOCancellation cancellation) throws InterruptedException {
+        Map<AEKey, CraftingGraphNode> nodes = new Object2ObjectLinkedOpenHashMap<>();
+        List<CraftingGraphEdge> edges = new ArrayList<>();
+        var pending = new ArrayDeque<AEKey>();
+        pending.add(universe.goal());
+        while (!pending.isEmpty()) {
+            cancellation.checkpoint();
+            var key = pending.removeFirst();
+            if (nodes.containsKey(key)) continue;
+            var selected = selectedView(universe, choices, key);
+            nodes.put(
+                key,
+                new CraftingGraphNode(
+                    key,
+                    selected == null ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf()
+                        : cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(selected)));
+            for (var edge : universe.outgoing(key)) {
+                if (CycleStructure.kind(edge) == CycleStructure.EdgeKind.ORDERING) continue;
+                var owner = edge.pattern()
+                    .producedKey();
+                if (edge.pattern() != (key.equals(owner) ? selected : selectedView(universe, choices, owner))) continue;
+                edges.add(edge);
+                pending.addLast(edge.requiredInput());
+            }
+        }
+        var graph = new CraftingDependencyGraph(universe.goal(), nodes, edges);
+        return finish(
+            choices,
+            tarjan.analyze(graph, cancellation),
+            graph,
+            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf(),
+            false,
+            cancellation);
+    }
+
+    private static CompiledPattern selectedView(CraftingDependencyGraph universe, Map<AEKey, Integer> choices,
+        AEKey key) {
+        int index = choices.getOrDefault(key, 0);
+        for (var pattern : universe.nodes()
+            .get(key)
+            .candidatePatterns()) {
+            if (pattern.fastSupported() && index-- == 0) return pattern;
+        }
+        return null;
+    }
+
     public Selection selectWithChoices(CraftingDependencyGraph universe, Map<AEKey, Integer> choices,
         ECOCancellation cancellation) throws InterruptedException {
         CraftingDependencyGraph active;

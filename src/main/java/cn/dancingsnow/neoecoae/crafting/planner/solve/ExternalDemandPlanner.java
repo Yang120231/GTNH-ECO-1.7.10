@@ -517,7 +517,8 @@ public final class ExternalDemandPlanner {
             ignored -> filterNetwork(network, goal, forbiddenMembers, forbiddenPatterns));
         CompiledNetwork filtered = base.withGoal(goal);
         var graph = graphBuilder.build(filtered, cancellation);
-        var selection = routeSelector.select(graph, cancellation);
+        var selection = filtered.materialRoute() ? routeSelector.selectMaterialRoute(graph, cancellation)
+            : routeSelector.select(graph, cancellation);
         // The producer tables are shared with every other goal of this component; an entry only retains its
         // goal-reachable graph and selection. Weighing it by the whole network meant large packs never cached.
         long weight = (long) graph.nodes()
@@ -570,7 +571,10 @@ public final class ExternalDemandPlanner {
                 .filter(material -> !forbiddenMembers.contains(material))
                 .collect(java.util.stream.Collectors.toSet()),
             patterns,
-            edges);
+            edges,
+            java.util.Collections.emptyMap(),
+            false,
+            network.materialRoute());
     }
 
     private static Outcome failure(CycleExternalDemandStatus status, Map<AEKey, PlannerAmount> missing,

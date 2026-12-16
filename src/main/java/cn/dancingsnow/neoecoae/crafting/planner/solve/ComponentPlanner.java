@@ -23,6 +23,8 @@ import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveResult;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveStatus;
 import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolver;
 import cn.dancingsnow.neoecoae.crafting.planner.graph.CondensationGraph;
+import cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphBuilder;
+import cn.dancingsnow.neoecoae.crafting.planner.graph.CycleStructure;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ComponentPlanningResult;
 import cn.dancingsnow.neoecoae.crafting.planner.result.CycleDiagnostic;
 import cn.dancingsnow.neoecoae.crafting.planner.result.CycleExecutionDisposition;
@@ -994,7 +996,7 @@ public final class ComponentPlanner {
                 ignorePatternSubstitutions,
                 cancellation);
 
-            if (attempt.cyclicRouteChoices()
+            if (network.materialRoute() || attempt.cyclicRouteChoices()
                 .isEmpty() || !classifiedRoutes.add(attempt.cyclicRouteChoices())) break;
             // Numeric fallback may introduce a multi-recipe SCC. Reclassify the exact attempted route
             // and restart from the untouched inventory; do not hand it back to the native DAG planner.
@@ -1149,6 +1151,180 @@ public final class ComponentPlanner {
         return outcome;
     }
 
+    private static boolean hasJointCycle(ActiveRouteSelector.Selection selection) {
+        var graph = selection.condensation()
+            .source();
+        return selection.cyclicComponents()
+            .stream()
+            .flatMap(
+                c -> c.members()
+                    .stream())
+            .anyMatch(
+                key -> graph.outgoing(key)
+                    .stream()
+                    .anyMatch(edge -> CycleStructure.kind(edge) == CycleStructure.EdgeKind.ORDERING));
+    }
+
+    private static CompiledNetwork materialNetwork(CompiledNetwork network, ActiveRouteSelector.Selection original,
+        PlannerInventorySnapshot snapshot, ECOCancellation budget) throws InterruptedException {
+        // Keep the requested product (an additional amount) and all finite producers.
+        // Only this attempt treats inexhaustible inputs as terminal leaves.
+        var producers = new LinkedHashMap<>(network.producers());
+        for (var key : snapshot.unboundedKeys()) {
+            if (!key.equals(network.goal()) && producers.containsKey(key)) producers.put(key, JdkCompat.listOf());
+        }
+        // Offer secondary views inside affected components; GTNH already compiles the primary chains. They share
+        // the compiled physical pattern, full outputs and one firing ledger.
+        Set<AEKey> trialKeys = new LinkedHashSet<>();
+        for (var cycle : original.cyclicComponents()) trialKeys.addAll(cycle.members());
+        int id = network.reachablePatternCount();
+        int edges = network.edgeCount();
+        for (var views : new ArrayList<>(producers.values())) {
+            budget.checkpoint();
+            for (var source : views) {
+                if (!source.fastSupported() || source.outputs()
+                    .size() < 2
+                    || source.specialAnalysis()
+                        .special())
+                    continue;
+                for (var output : SolveWorkspace.outputAmounts(source, PlannerAmount.ONE)
+                    .entrySet()) {
+                    var key = output.getKey();
+                    if (!trialKeys.contains(key) || snapshot.isUnbounded(key)
+                        || !producers.containsKey(key)
+                        || producers.get(key)
+                            .stream()
+                            .anyMatch(
+                                p -> p.details()
+                                    .equals(source.details())))
+                        continue;
+                    // A partial or equal return cannot supply additional units of its own input.
+                    // Only suppress the synthetic view. Keep gross I/O and startup cost on the
+                    // physical recipe, including any genuine net gain that requires a seed.
+                    var consumed = PlannerAmount.ZERO;
+                    for (var input : source.inputs()) {
+                        if (input.key()
+                            .equals(key) && !input.ignoresComponents()
+                            && !input.reusable()) {
+                            consumed = consumed.add(input.amountPerPattern());
+                        }
+                    }
+                    if (output.getValue()
+                        .compareTo(consumed) <= 0) continue;
+                    var extended = new ArrayList<>(producers.get(key));
+                    extended.add(
+                        new CompiledPattern(
+                            id++,
+                            source.details(),
+                            key,
+                            output.getValue(),
+                            source.inputs(),
+                            source.outputs(),
+                            true,
+                            source.unsupportedReason(),
+                            source.netGrowthValidated(),
+                            source.semantics(),
+                            source.specialAnalysis()));
+                    producers.put(key, extended);
+                    edges += source.inputs()
+                        .size();
+                }
+            }
+        }
+        return new CompiledNetwork(
+            network.goal(),
+            producers,
+            network.emittable(),
+            id,
+            edges,
+            JdkCompat.mapOf(),
+            false,
+            true);
+    }
+
+    private @Nullable Outcome tryMaterialRoute(CompiledNetwork network, ActiveRouteSelector.Selection original,
+        PlannerInventorySnapshot snapshot, long amount, boolean ignorePatternSubstitutions, ECOPlanningBudget parent,
+        SeedFloors seeds, CandidateValidator validator) throws InterruptedException {
+        var budget = parent.slice(
+            Math.max(1L, PlanningSettings.Crafting.ecoPlanningMaxWork / ALTERNATIVE_ROUTE_SHARE),
+            Math.max(1L, PlanningSettings.Crafting.ecoPlanningMaxMillis) * 1_000_000L / ALTERNATIVE_ROUTE_SHARE);
+        long started = ECOPlanningStageLogger.start();
+        try {
+            var trial = materialNetwork(network, original, snapshot, budget);
+            var graph = new CraftingGraphBuilder().build(trial, budget);
+            var selection = activeRouteSelector.selectMaterialRoute(graph, budget);
+            var resolver = new CandidateResolver();
+            var failures = new CycleFailureCache(cycleSolver);
+            var external = new ExternalDemandPlanner(acyclicSolver);
+            int attempts = 0;
+            while (true) {
+                budget.checkpoint();
+                attempts++;
+                // A producer change may expose a new self-growing loop. Recompute from the
+                // original snapshot so no rejected reservation or co-product survives.
+                var uncovered = selection.cyclicComponents()
+                    .stream()
+                    .filter(
+                        cycle -> seeds.within(cycle)
+                            .isEmpty())
+                    .collect(JdkCompat.toList());
+                var extra = seedFloors(trial, uncovered, snapshot, true, budget);
+                var stock = extra.reduce(snapshot);
+                var result = plan(
+                    trial,
+                    selection,
+                    stock,
+                    amount,
+                    true,
+                    ignorePatternSubstitutions,
+                    budget,
+                    failures,
+                    external,
+                    seeds.withAdditional(extra),
+                    true);
+                extra.report(result.trace());
+                boolean accepted = result.status() == PlanningStatus.SUCCESS && validator.accept(result);
+                var choices = new LinkedHashMap<>(selection.choices());
+                if (accepted || result.status() == PlanningStatus.SUCCESS
+                    || result.state().orderedProducerShortage
+                    || (maxRouteAttempts > 0 && attempts >= maxRouteAttempts)
+                    || !resolver.advanceAfterFailure(trial, result.state(), choices)) {
+                    return accepted ? result : null;
+                }
+                selection = activeRouteSelector.selectMaterialRoute(graph, choices, budget);
+            }
+        } catch (ECOPlanningBudget.Exhausted exhausted) {
+            parent.checkpoint();
+            return null;
+        } finally {
+            ECOPlanningStageLogger.finish("material_route", started);
+        }
+    }
+
+    private static boolean denseCycle(CycleComponent cycle, long proofCost) {
+        return (long) cycle.members()
+            .size() * cycle.patterns()
+                .size()
+            > proofCost;
+    }
+
+    private CycleSolveResult solveForShortageReport(CycleSolveRequest request, ECOCancellation check, long proofCost)
+        throws InterruptedException {
+        if (!denseCycle(request.component(), proofCost) || !(check instanceof ECOPlanningBudget budget)) {
+            return cycleSolver.solve(request, check);
+        }
+        // Keep cheap witnesses, but do not spend the order's entire budget explaining an impossible route.
+        try {
+            return cycleSolver.solve(request, budget.slice(200_000L, 50_000_000L));
+        } catch (ECOPlanningBudget.Exhausted exhausted) {
+            budget.checkpoint();
+            return CycleSolveResult.failure(
+                CycleSolveStatus.UNKNOWN_BUDGET,
+                cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolveDiagnostic.Code.STATE_BUDGET_EXHAUSTED,
+                "Cycle detail budget exhausted after proven order shortage");
+        }
+    }
+
     /**
      * {@code snapshot} excludes reserved seeds and drives every plan. {@code owned} is the full stock: startup and
      * optimistic-quantity proofs must see the seeds, because a planned cycle may borrow them as working stock, and
@@ -1158,9 +1334,31 @@ public final class ComponentPlanner {
         ActiveRouteSelector.Selection activeSelection, PlannerInventorySnapshot snapshot,
         PlannerInventorySnapshot owned, long amount, boolean cyclePlanningEnabled, boolean ignorePatternSubstitutions,
         ECOCancellation cancellation, SeedFloors seeds, CandidateValidator validator) throws InterruptedException {
-        // The ordinary route plan always runs first: it is fast and follows AE's producer order. The joint model is
-        // a recovery for orders that plan does not complete (or a short, optional improvement), never a prefix.
-        CycleFailureCache failures = new CycleFailureCache(cycleSolver);
+        // Only a proof over ALL producers and the original stock can make cycle work diagnostic-only.
+        long proofCost = (long) network.edgeCount() + network.reachablePatternCount()
+            + owned.amounts()
+                .size();
+        var assessment = cyclePlanningEnabled && activeSelection.cyclicComponents()
+            .stream()
+            .anyMatch(cycle -> denseCycle(cycle, proofCost))
+                ? RouteQuantityProof.beforeCycles(network, owned, amount, (ECOPlanningBudget) cancellation)
+                : null;
+        RouteQuantityProof.Prepared supply = assessment == null ? null : assessment.supply();
+        PlannerAmount earlyBound = assessment == null ? null : assessment.insufficientOutput();
+        if (cyclePlanningEnabled && earlyBound == null && hasJointCycle(activeSelection)) {
+            var trial = tryMaterialRoute(
+                network,
+                activeSelection,
+                snapshot,
+                amount,
+                ignorePatternSubstitutions,
+                (ECOPlanningBudget) cancellation,
+                seeds,
+                validator);
+            if (trial != null) return trial;
+        }
+        CycleFailureCache failures = new CycleFailureCache(
+            earlyBound == null ? cycleSolver : (request, check) -> solveForShortageReport(request, check, proofCost));
         ExternalDemandPlanner externalDemandPlanner = new ExternalDemandPlanner(acyclicSolver);
         long preferredStarted = ECOPlanningStageLogger.start();
         Outcome preferred = plan(
@@ -1271,11 +1469,13 @@ public final class ComponentPlanner {
             if (executable && (!cancellation.improveCompletedPlans() || !network.multiplePaths())) return preferred;
             // Preserve the completed route's material report if this proof itself exhausts the session.
             // It runs before the heavyweight joint model and whole-route alternatives.
-            RouteQuantityProof.Prepared supply = null;
+
             if (preferred.status() != PlanningStatus.SUCCESS) {
                 long proofStarted = ECOPlanningStageLogger.start();
-                supply = RouteQuantityProof.prepareBounded(network, owned, (ECOPlanningBudget) cancellation);
-                boolean unreachable = supply != null && supply.goalUnreachable(cancellation);
+                if (assessment == null)
+                    supply = RouteQuantityProof.prepareBounded(network, owned, (ECOPlanningBudget) cancellation);
+                boolean unreachable = assessment != null ? assessment.unreachable()
+                    : supply != null && supply.goalUnreachable(cancellation);
                 ECOPlanningStageLogger.finish("startup_proof", proofStarted);
                 if (unreachable) {
                     preferred.trace()
@@ -1285,8 +1485,9 @@ public final class ComponentPlanner {
                                 "No producer route can start even with independent stock per slot and unlimited reachable outputs"));
                     return preferred;
                 }
-                var bound = supply == null ? null
-                    : supply.insufficientOutput(amount, JdkCompat.mapOf(), JdkCompat.setOf(), cancellation);
+                var bound = assessment != null ? earlyBound
+                    : supply == null ? null
+                        : supply.insufficientOutput(amount, JdkCompat.mapOf(), JdkCompat.setOf(), cancellation);
                 if (bound != null) {
                     preferred.trace()
                         .addDiagnostic(

@@ -255,7 +255,8 @@ public final class AcyclicCraftingSolver {
             if (state == null) {
                 return cyclicRouteOutcome(network, inventory, choices, trace);
             }
-            if (attempt == 0 && currentRoute != null
+            if (!network.materialRoute() && attempt == 0
+                && currentRoute != null
                 && deferredPatterns.isEmpty()
                 && !ignorePatternSubstitutions
                 && network.multiplePaths()
@@ -291,7 +292,8 @@ public final class AcyclicCraftingSolver {
                 trace.addDiagnostic(new PlannerDiagnostic(PlannerDiagnostic.Code.FAST_DAG, "Acyclic aggregated solve"));
                 return new Outcome(PlanningStatus.SUCCESS, state, trace);
             }
-            if (state.orderedProducerShortage || !candidates.advanceAfterFailure(network, state, choices)) {
+            if (state.orderedProducerShortage || (network.materialRoute() && additionalGoal)
+                || !candidates.advanceAfterFailure(network, state, choices)) {
                 // A later unsupported alternative must not erase a completely calculated material list.
                 if (!state.unsupported.isEmpty() && missingRoute != null) state = missingRoute;
                 addTrace(network, state, amount, trace);
@@ -499,7 +501,8 @@ public final class AcyclicCraftingSolver {
             route.keys(),
             selected,
             deferredPatterns,
-            stockLeaves);
+            stockLeaves,
+            network.materialRoute());
 
         goals.keySet()
             .forEach(pending::add);
@@ -557,7 +560,8 @@ public final class AcyclicCraftingSolver {
             cancellation,
             ignorePatternSubstitutions);
         if (restored) specialResolver.restoreReservations(saved.reusableStock);
-        List<AEKey> prefix = !workspace.tryOrderedProducers && checkpointBefore != null
+        List<AEKey> prefix = !network.materialRoute() && !workspace.tryOrderedProducers
+            && checkpointBefore != null
             && stockLeaves.isEmpty()
             && retryPossible
             && route.keys()
@@ -702,6 +706,11 @@ public final class AcyclicCraftingSolver {
             Map<AEKey, PlannerAmount> produced = expansion == null ? SolveWorkspace.outputAmounts(pattern, times)
                 : expansion.outputs();
 
+            if (network.materialRoute() && produced.size() > 1) {
+                produced = new java.util.LinkedHashMap<>(produced);
+                produced.keySet()
+                    .removeIf(output -> !pending.canCredit(pattern, output, selected));
+            }
             creditPatternOutputs(state, pattern, key, requested, produced);
             specialResolver.resolve(pattern, times);
             for (int slot = 0; slot < pattern.inputs()

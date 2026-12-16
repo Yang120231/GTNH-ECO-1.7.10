@@ -10,11 +10,12 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 
 @com.github.bsideup.jabel.Desugar
 public record CompiledNetwork(AEKey goal, Map<AEKey, List<CompiledPattern>> producers, Set<AEKey> emittable,
-    int reachablePatternCount, int edgeCount, Map<AEKey, List<CompiledPattern>> fastProducers, boolean multiplePaths) {
+    int reachablePatternCount, int edgeCount, Map<AEKey, List<CompiledPattern>> fastProducers, boolean multiplePaths,
+    boolean materialRoute) {
 
     public CompiledNetwork(AEKey goal, Map<AEKey, List<CompiledPattern>> producers, Set<AEKey> emittable,
         int reachablePatternCount, int edgeCount) {
-        this(goal, producers, emittable, reachablePatternCount, edgeCount, JdkCompat.mapOf(), false);
+        this(goal, producers, emittable, reachablePatternCount, edgeCount, JdkCompat.mapOf(), false, false);
     }
 
     public CompiledNetwork {
@@ -54,7 +55,8 @@ public record CompiledNetwork(AEKey goal, Map<AEKey, List<CompiledPattern>> prod
             reachablePatternCount,
             edgeCount,
             fastProducers,
-            multiplePaths);
+            multiplePaths,
+            materialRoute);
     }
 
     public Set<AEKey> keys() {

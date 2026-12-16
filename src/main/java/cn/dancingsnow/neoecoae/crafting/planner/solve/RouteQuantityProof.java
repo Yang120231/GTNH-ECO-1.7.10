@@ -41,6 +41,29 @@ final class RouteQuantityProof {
         return model == null ? null : new Prepared(model, inventory, cancellation);
     }
 
+    @com.github.bsideup.jabel.Desugar
+    record Assessment(Prepared supply, boolean unreachable, @Nullable PlannerAmount insufficientOutput) {}
+
+    /** Share one allowance across compilation and propagation before a dense cycle solve. */
+    public static @Nullable Assessment beforeCycles(CompiledNetwork network, PlannerInventorySnapshot owned,
+        long requested, ECOPlanningBudget parent) throws InterruptedException {
+        var budget = parent.slice(400_000L, 500_000_000L);
+        try {
+            Prepared prepared = prepare(network, owned, budget);
+            if (prepared == null) return null;
+            // A self-growing loop may have no finite upper bound but still lack its first firing.
+            if (prepared.goalUnreachable(budget)) return new Assessment(prepared, true, PlannerAmount.ZERO);
+            return new Assessment(
+                prepared,
+                false,
+                prepared
+                    .propagate(requested, java.util.Collections.emptyMap(), java.util.Collections.emptySet(), budget));
+        } catch (ECOPlanningBudget.Exhausted unknown) {
+            parent.checkpoint();
+            return null;
+        }
+    }
+
     static @Nullable Prepared prepareBounded(CompiledNetwork network, PlannerInventorySnapshot inventory,
         ECOPlanningBudget budget) throws InterruptedException {
         try {

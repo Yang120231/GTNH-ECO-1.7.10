@@ -30,7 +30,7 @@ final class JointOutputDemandQueue {
     private final int initialRanks;
 
     JointOutputDemandQueue(List<AEKey> order, Map<AEKey, CompiledPattern> selected,
-        Set<IPatternDetails> deferredPatterns, Set<AEKey> stockLeaves) {
+        Set<IPatternDetails> deferredPatterns, Set<AEKey> stockLeaves, boolean materialRoute) {
         for (AEKey key : order) rank.putIfAbsent(key, rank.size());
         initialRanks = rank.size();
         selected.forEach((key, pattern) -> {
@@ -42,6 +42,7 @@ final class JointOutputDemandQueue {
                         .add(key);
                 }
             }
+            if (materialRoute) return;
             for (var output : pattern.outputs()) {
                 if (!output.what()
                     .equals(key)) {
@@ -50,6 +51,24 @@ final class JointOutputDemandQueue {
                 }
             }
         });
+    }
+
+    /**
+     * On the material route, consume a co-product only if every consumer precedes the
+     * supplier in demand order (executes after it), or both views share one firing.
+     * Other output is still physical surplus, never a prerequisite for this attempt.
+     */
+    boolean canCredit(CompiledPattern source, AEKey output, Map<AEKey, CompiledPattern> selected) {
+        AEKey product = source.producedKey();
+        if (product.equals(output)) return true;
+        var other = selected.get(output);
+        if (other != null && other.details()
+            .equals(source.details())) return true;
+        int supplier = rank.get(product);
+        for (var consumer : dependents.getOrDefault(output, java.util.Collections.emptySet())) {
+            if (rank.get(consumer) >= supplier) return false;
+        }
+        return true;
     }
 
     void add(AEKey key) {
