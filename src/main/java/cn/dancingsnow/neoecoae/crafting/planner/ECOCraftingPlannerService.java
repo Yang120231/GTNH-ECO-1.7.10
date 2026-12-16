@@ -310,6 +310,26 @@ public final class ECOCraftingPlannerService {
             return result;
         }
 
+        void prewarm(ECOCancellation cancellation) throws InterruptedException {
+            ensureCompiled(new ECOPlanningBudget(cancellation));
+        }
+
+        boolean matches(Session other) {
+            return craftingService == other.craftingService && goal.equals(other.goal)
+                && cyclePlanningEnabled == other.cyclePlanningEnabled
+                && ignorePatternSubstitutions == other.ignorePatternSubstitutions
+                && fuzzyPlanningItemIds.equals(other.fuzzyPlanningItemIds);
+        }
+
+        void reuseStructure(Session source) {
+            if (!matches(source) || !source.isStructureCurrent()) return;
+            compiled = source.compiled;
+            ordinaryRoute = source.ordinaryRoute;
+            condensation = source.condensation;
+            compiledContractGeneration = source.compiledContractGeneration;
+            compiledProviderRevision = source.compiledProviderRevision;
+        }
+
         private void ensureCompiled(ECOCancellation cancellation) throws InterruptedException {
             if (compiled != null && (condensation != null || ordinaryRoute != null)
                 && compiledContractGeneration == PatternRuntime.reloadGeneration()) {

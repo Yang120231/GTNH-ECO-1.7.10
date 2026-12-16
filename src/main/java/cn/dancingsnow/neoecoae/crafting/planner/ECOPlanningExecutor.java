@@ -52,6 +52,13 @@ public final class ECOPlanningExecutor {
         return submit(executor, task);
     }
 
+    /** Never queue a menu preview behind CPU work. */
+    static synchronized <T> @Nullable Future<T> tryPreview(Callable<T> task) {
+        if (improvements != null && (improvements.getActiveCount() != 0 || !improvements.getQueue()
+            .isEmpty())) return null;
+        return tryImprove(task);
+    }
+
     public static synchronized <T> @Nullable Future<T> tryImprove(Callable<T> task) {
         if (!accepting) return null;
         if (improvements == null) improvements = improvementExecutor();

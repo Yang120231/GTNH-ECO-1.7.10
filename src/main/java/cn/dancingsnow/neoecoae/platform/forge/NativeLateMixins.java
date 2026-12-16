@@ -39,6 +39,7 @@ public final class NativeLateMixins implements ILateMixinLoader {
                 "ContainerCraftConfirmAccessor",
                 "NativeCraftingCalculationTimeMixin",
                 "NativeLiteCalculationTimeMixin",
+                "ContainerCraftAmountMixin",
                 "ContainerCraftConfirmStartMixin",
                 "RemoteTileGuiReachMixin"));
         if (loadedMods.contains("gregtech")) {

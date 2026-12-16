@@ -133,6 +133,21 @@ public final class NativeECOPlanning {
         return true;
     }
 
+    public static void prewarm(World world, IGrid grid, BaseActionSource source, IAEStack<?> output) {
+        if (world == null || world.isRemote || grid == null || source == null || output == null) return;
+        var host = fastPlannerHost(grid, IActionSource.of(source));
+        if (host == null) return;
+        var key = AEKey.fromNative(output);
+        var options = ECOPlannerOptions.from(host);
+        if (key == null || NativePlannerRouting.routeToNative(grid, output, options.ignorePatternSubstitutions()))
+            return;
+        ECOPlanningService.prewarm(
+            GridView.of(grid)
+                .captureCraftingService(world),
+            key,
+            options);
+    }
+
     public static Future<ICraftingJob> begin(World world, IGrid grid, BaseActionSource source, IAEStack<?> output,
         ICraftingCallback callback) {
         return begin(world, grid, source, output, callback, Collections.emptySet());
@@ -200,6 +215,7 @@ public final class NativeECOPlanning {
     }
 
     public static void tick() {
+        ECOPlanningService.expirePreview(false);
         for (Pending pending : new ArrayList<>(PENDING)) {
             if (!pending.session.isRunning() || !pending.isWorldLoaded()) {
                 pending.cancel(true);
@@ -221,6 +237,7 @@ public final class NativeECOPlanning {
     }
 
     public static void unload(World world) {
+        ECOPlanningService.expirePreview(true);
         for (Pending pending : new ArrayList<>(PENDING)) if (pending.world == world) {
             pending.cancel(true);
             PENDING.remove(pending);
@@ -228,6 +245,7 @@ public final class NativeECOPlanning {
     }
 
     public static void clear() {
+        ECOPlanningService.expirePreview(true);
         for (Pending pending : new ArrayList<>(PENDING)) pending.cancel(true);
         PENDING.clear();
     }

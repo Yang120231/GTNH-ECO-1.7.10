@@ -1,5 +1,7 @@
 package cn.dancingsnow.neoecoae.crafting.planner;
 
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
 import net.minecraft.world.World;
@@ -7,11 +9,13 @@ import net.minecraft.world.World;
 import org.jetbrains.annotations.Nullable;
 
 import cn.dancingsnow.neoecoae.api.me.planning.ECOPlannerOptions;
+import cn.dancingsnow.neoecoae.crafting.planner.compile.CompiledStructureCache;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ECOPlanningResult;
 import cn.dancingsnow.neoecoae.crafting.planner.solve.PlannerInventorySnapshot;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CalculationStrategy;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingServiceView;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingPlan;
+import cn.dancingsnow.neoecoae.platform.ae2.crafting.PatternRuntime;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.GridView;
 import cn.dancingsnow.neoecoae.platform.ae2.grid.IActionSource;
 import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
@@ -23,6 +27,52 @@ import cn.dancingsnow.neoecoae.platform.ae2.key.AEKey;
 public final class ECOPlanningService {
 
     private static final ECOCraftingPlannerService PLANNER = new ECOCraftingPlannerService();
+
+    @com.github.bsideup.jabel.Desugar
+    private record Preview(ECOCraftingPlannerService.Session session, Future<?> work, long started) {}
+
+    private static volatile Preview preview;
+
+    /** Called on the server thread with the same frozen catalog as confirmation, never live inventory. */
+    public static void prewarm(CraftingServiceView catalog, AEKey goal, ECOPlannerOptions options) {
+        Preview previous = preview;
+        if (previous != null && !previous.work()
+            .isDone()) return;
+        long revision = CompiledStructureCache.revision(catalog);
+        if (revision < 0 || CompiledStructureCache.get(
+            catalog,
+            revision,
+            PatternRuntime.reloadGeneration(),
+            goal,
+            options.cyclePlanningEnabled(),
+            options.fuzzyPlanningItemIds()) != null) return;
+        var session = PLANNER.createSession(
+            catalog,
+            goal,
+            PlannerInventorySnapshot.exact(java.util.Collections.emptyMap(), java.util.Collections.emptySet()),
+            options.cyclePlanningEnabled(),
+            options.ignorePatternSubstitutions(),
+            options.fuzzyPlanningItemIds());
+        if (previous != null && previous.session()
+            .matches(session)
+            && previous.session()
+                .isStructureCurrent())
+            return;
+        var work = ECOPlanningExecutor.tryPreview(() -> {
+            session.prewarm(ECOPlanningService::checkpoint);
+            return null;
+        });
+        if (work != null) preview = new Preview(session, work, System.nanoTime());
+    }
+
+    public static void expirePreview(boolean unloading) {
+        Preview current = preview;
+        if (current != null && (unloading || System.nanoTime() - current.started() >= 30_000_000_000L)) {
+            preview = null;
+            current.work()
+                .cancel(true);
+        }
+    }
 
     private ECOPlanningService() {}
 
@@ -51,6 +101,17 @@ public final class ECOPlanningService {
     static Future<ICraftingPlan> begin(ECOCraftingPlannerService.Session session, long amount,
         CalculationStrategy strategy) {
         return ECOPlanningExecutor.submit(() -> {
+            Preview pending = preview;
+            if (pending != null && pending.session()
+                .matches(session)) {
+                try {
+                    pending.work()
+                        .get();
+                    session.reuseStructure(pending.session());
+                } catch (ExecutionException | CancellationException ignored) {
+                    // Speculation is optional. Compile normally on a miss or invalidation.
+                }
+            }
             ECOPlanningResult result = calculate(session, amount, strategy, ECOPlanningService::checkpoint);
             startImprovements(session, result);
             return result.plan();
