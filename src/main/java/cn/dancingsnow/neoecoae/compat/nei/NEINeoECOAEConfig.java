@@ -25,6 +25,12 @@ public final class NEINeoECOAEConfig implements IConfigureNEI, IContainerObjectH
     public void loadConfig() {
         GuiContainerManager.addObjectHandler(this);
         API.registerUsageHandler(new ECOCellViewHandler());
+        for (var kind : WorldTransformRecipeHandler.installedKinds()) {
+            var handler = new WorldTransformRecipeHandler(kind);
+            API.registerRecipeHandler(handler);
+            API.registerUsageHandler(handler);
+            API.addRecipeCatalyst(kind.icon(), handler);
+        }
         for (var kind : WorkstationRecipeHandler.Kind.values()) {
             var handler = new WorkstationRecipeHandler(kind);
             API.registerRecipeHandler(handler);
@@ -59,6 +65,16 @@ public final class NEINeoECOAEConfig implements IConfigureNEI, IContainerObjectH
 
     @SubscribeEvent
     public void registerHandlerInfo(NEIRegisterHandlerInfosEvent event) {
+        for (var kind : WorldTransformRecipeHandler.installedKinds()) {
+            event.registerHandlerInfo(
+                    new HandlerInfo.Builder(kind.id(), getName(), NeoECOAE.MODID)
+                            .setDisplayStack(kind.icon())
+                            .setWidth(166)
+                            .setHeight(WorldTransformRecipeHandler.HEIGHT)
+                            .setShowOverlayButton(false)
+                            .build()
+            );
+        }
         event.registerHandlerInfo(
             new HandlerInfo.Builder(ECOCellViewHandler.class, getName(), NeoECOAE.MODID)
                 .setDisplayStack(new ItemStack(NativeContent.item("eco_item_storage_cell_16m")))
