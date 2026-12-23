@@ -108,13 +108,13 @@ public class ECOCraftingCPULogic implements CraftingJobPersistenceContext, ECOCr
                 ECOCraftingLifecycle.firePatternDispatched(event);
             });
         this.fastPathDispatcher = new ECOCraftingFastPathDispatcher(this, energyTransaction, dispatchAccounting);
-        var processingDispatcher = new ECOProcessingPatternDispatcher(this, energyTransaction, dispatchAccounting);
+        var linear = new ECOLinearBatchDispatch(energyTransaction, dispatchAccounting);
+        var processingDispatcher = new ECOProcessingPatternDispatcher(
+                this, energyTransaction, dispatchAccounting, linear
+        );
         this.providerDispatcher = new ECOCraftingProviderDispatcher(
-            this,
-            fastPathDispatcher,
-            processingDispatcher,
-            energyTransaction,
-            dispatchAccounting);
+                this, fastPathDispatcher, processingDispatcher, linear
+        );
         this.vanillaExecutor = new ECOVanillaCraftingExecutor(this, energyTransaction, processingDispatcher);
         this.taskScheduler = new ECOCraftingTaskScheduler(providerDispatcher);
         this.outputDelivery = new ECOCraftingOutputDelivery(this);

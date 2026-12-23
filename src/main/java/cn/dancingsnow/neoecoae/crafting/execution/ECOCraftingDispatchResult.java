@@ -3,6 +3,7 @@ package cn.dancingsnow.neoecoae.crafting.execution;
 import java.util.ArrayList;
 import java.util.List;
 
+import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOFastPathStacks;
 import cn.dancingsnow.neoecoae.platform.ae2.key.GenericStack;
 import cn.dancingsnow.neoecoae.platform.ae2.key.KeyCounter;
 
@@ -29,9 +30,20 @@ record ECOCraftingDispatchResult(long acceptedCrafts, List<GenericStack> outputs
         return new ECOCraftingDispatchResult(1L, stacks(outputs), stacks(remainders));
     }
 
-    static ECOCraftingDispatchResult batch(long acceptedCrafts, List<GenericStack> outputs,
-        List<GenericStack> remainders) {
+    static ECOCraftingDispatchResult batch(
+            long acceptedCrafts,
+            List<GenericStack> outputs,
+            List<GenericStack> remainders
+    ) {
         return new ECOCraftingDispatchResult(acceptedCrafts, outputs, remainders);
+    }
+
+    static ECOCraftingDispatchResult linear(ECOCraftingDispatchRequest request, long copies) {
+        return batch(
+                copies,
+                ECOFastPathStacks.copyCounter(request.outputs(), copies),
+                ECOFastPathStacks.copyCounter(request.remainders(), copies)
+        );
     }
 
     private static List<GenericStack> stacks(KeyCounter counter) {

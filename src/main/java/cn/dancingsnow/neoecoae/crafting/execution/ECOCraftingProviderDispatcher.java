@@ -7,14 +7,12 @@ import java.util.function.Consumer;
 import org.jetbrains.annotations.Nullable;
 
 import appeng.api.networking.energy.IEnergyGrid;
-import cn.dancingsnow.neoecoae.api.me.provider.ECOIndeterminateBatchException;
+import appeng.util.ScheduledReason;
+import cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProvider;
 import cn.dancingsnow.neoecoae.compat.proghatches.ProgrammableHatchCrafting;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission;
-import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchExecutor;
 import cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchMode;
-import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOBatchCraftingHelper;
-import cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOFastPathStacks;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.CraftingCpuHelper;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.ICraftingProvider;
 import cn.dancingsnow.neoecoae.platform.ae2.crafting.IPatternDetails;
@@ -33,24 +31,32 @@ final class ECOCraftingProviderDispatcher {
     private final ECOCraftingCPULogic owner;
     private final ECOCraftingFastPathDispatcher fastPath;
     private final ECOProcessingPatternDispatcher processing;
-    private final ECOCraftingEnergyTransaction energyTransaction;
-    private final ECOCraftingDispatchAccounting accounting;
+    private final ECOLinearBatchDispatch linear;
 
-    ECOCraftingProviderDispatcher(ECOCraftingCPULogic owner, ECOCraftingFastPathDispatcher fastPath,
-        ECOProcessingPatternDispatcher processing, ECOCraftingEnergyTransaction energyTransaction,
-        ECOCraftingDispatchAccounting accounting) {
+    ECOCraftingProviderDispatcher(
+            ECOCraftingCPULogic owner,
+            ECOCraftingFastPathDispatcher fastPath,
+            ECOProcessingPatternDispatcher processing,
+            ECOLinearBatchDispatch linear
+    ) {
         this.owner = owner;
         this.fastPath = fastPath;
         this.processing = processing;
-        this.energyTransaction = energyTransaction;
-        this.accounting = accounting;
+        this.linear = linear;
     }
 
-    boolean isEligible(ICraftingProvider provider, IPatternDetails pattern, ECOCraftingDispatchBudget budget,
-        ECOProcessingPatternDispatcher.ProbeState feedback) {
-        if (budget.canAttemptOrdinary() && feedback.singles.canSubmitSingle(budget.tick())) return true;
-        return processing.mayAttemptScaled(provider, pattern, budget) || !NativeProviderAdapters.isEnabled(provider)
-            && (fastPath.supportsBatch(provider) || provider instanceof ECOParallelCraftingProvider);
+    boolean isEligible(
+            ICraftingProvider provider,
+            IPatternDetails pattern,
+            ECOCraftingDispatchBudget budget,
+            ECOProcessingPatternDispatcher.ProbeState feedback
+    ) {
+        if (budget.canAttemptOrdinary() && feedback.singles.canSubmitSingle(budget.tick())) {
+            return true;
+        }
+        return processing.mayAttemptScaled(provider, pattern, budget)
+                || !NativeProviderAdapters.isEnabled(provider)
+                        && (fastPath.supportsBatch(provider) || provider instanceof ECOParallelCraftingProvider);
     }
 
     /**
@@ -58,7 +64,9 @@ final class ECOCraftingProviderDispatcher {
      * Counted virtual circuits do not go through physical-machine dispatch or its copy limit.
      */
     long dispatchLimit() {
-        if (owner == null || owner.cpu == null) return Long.MAX_VALUE;
+        if (owner == null || owner.cpu == null) {
+            return Long.MAX_VALUE;
+        }
         var host = owner.cpu.getCluster();
         var controller = host instanceof cn.dancingsnow.neoecoae.multiblock.cluster.NEComputationCluster
             ? ((cn.dancingsnow.neoecoae.multiblock.cluster.NEComputationCluster) host).getController()
@@ -68,149 +76,180 @@ final class ECOCraftingProviderDispatcher {
                 .smartDoublingDispatchLimit(controller.isNetworkSmartDoublingEnabled(), owner.cpu.getCoProcessors());
     }
 
-    private static ECOCraftingDispatchRequest withAllowedCrafts(ECOCraftingDispatchRequest request,
-        long allowedCrafts) {
-        if (request.allowedCrafts() == allowedCrafts) return request;
-        return new ECOCraftingDispatchRequest(
-            request.job(),
-            request.candidate(),
-            request.pattern(),
-            request.inputs(),
-            request.outputs(),
-            request.remainders(),
-            allowedCrafts,
-            request.inventory(),
-            request.level());
-    }
-
     private static long liveTaskRemaining(ECOCraftingDispatchRequest request) {
         var progress = request.job().tasks.get(request.pattern());
         return progress == null ? 0L : Math.max(0L, progress.value);
     }
 
-    Result dispatchCandidate(ECOCraftingDispatchRequest originalRequest, ECOProviderCursor.Traversal traversal,
-        ECOCraftingDispatchBudget budget, IEnergyGrid energyService, Consumer<ICraftingProvider> markProviderAttempt,
-        ECOCraftingNormalPush normalPush) {
+    private Result dispatchCircuits(
+            ECOCraftingDispatchRequest request,
+            Iterator<ICraftingProvider> providers,
+            ArrayList<ICraftingProvider> fallback,
+            ECOCraftingDispatchBudget budget,
+            IEnergyGrid energyService,
+            Consumer<ICraftingProvider> markProviderAttempt
+    ) {
+        // Instant dependency circuits take priority over counted queues and physical machines.
+        var counted = new ArrayList<NativeCraftingProvider>();
+        while (providers.hasNext()) {
+            if (owner.getJob() != request.job() || request.job().suspended || !budget.canStartSubmission()) {
+                return Result.none();
+            }
+            var provider = providers.next();
+            long accepted = processing.tryInstantCircuitDispatch(request, provider, energyService, markProviderAttempt);
+            if (accepted > 0) {
+                return Result.accepted(accepted, true);
+            }
+            if (request.job().suspended) {
+                return Result.none();
+            }
+            if (provider instanceof NativeCraftingProvider nativeProvider
+                    && nativeProvider.supportsCircuitBatch(request.pattern())) {
+                counted.add(nativeProvider);
+            } else {
+                fallback.add(provider);
+            }
+        }
+
+        ScheduledReason rejectedReason = null;
+        for (var provider : counted) {
+            if (budget.remainingScaled() <= 0 || !budget.canStartSubmission()) {
+                break;
+            }
+            if (owner.getJob() != request.job() || request.job().suspended) {
+                return Result.none();
+            }
+            if (provider.isBusy()) {
+                rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
+                continue;
+            }
+
+            long remaining = Math.min(request.allowedCrafts(), liveTaskRemaining(request));
+            int submissionsBefore = budget.remainingScaled();
+            long accepted = processing.dispatchCircuitBatch(
+                    request.withAllowedCrafts(remaining), provider, energyService,
+                    () -> {
+                        budget.recordScaledProbe();
+                        markProviderAttempt.accept(provider);
+                    }
+            );
+            if (accepted > 0) {
+                return Result.accepted(accepted, true);
+            }
+            if (request.job().suspended) {
+                return Result.none();
+            }
+            if (budget.remainingScaled() < submissionsBefore) {
+                rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
+            }
+        }
+        return Result.none(rejectedReason);
+    }
+
+    Result dispatchCandidate(
+            ECOCraftingDispatchRequest originalRequest,
+            ECOProviderCursor.Traversal traversal,
+            ECOCraftingDispatchBudget budget,
+            IEnergyGrid energyService,
+            Consumer<ICraftingProvider> markProviderAttempt,
+            ECOCraftingNormalPush normalPush
+    ) {
         Iterator<ICraftingProvider> providers = traversal;
-        appeng.util.ScheduledReason rejectedReason = null;
+        ScheduledReason rejectedReason = null;
         if (ECOProcessingPatternDispatcher.isCircuitRequest(originalRequest)) {
-            var counted = new ArrayList<NativeCraftingProvider>();
             var fallback = new ArrayList<ICraftingProvider>();
-            while (providers.hasNext()) {
-                if (owner.getJob() != originalRequest.job() || originalRequest.job().suspended
-                    || !budget.canStartSubmission()) return Result.none();
-                var provider = providers.next();
-                long accepted = processing
-                    .tryInstantCircuitDispatch(originalRequest, provider, energyService, markProviderAttempt);
-                if (accepted > 0) return Result.accepted(accepted, true);
-                if (originalRequest.job().suspended) return Result.none();
-                if (provider instanceof NativeCraftingProvider nativeProvider
-                    && nativeProvider.supportsCircuitBatch(originalRequest.pattern())) counted.add(nativeProvider);
-                else fallback.add(provider);
+            var circuits = dispatchCircuits(
+                    originalRequest, providers, fallback,
+                    budget, energyService, markProviderAttempt
+            );
+            if (circuits.accepted() || originalRequest.job().suspended
+                    || owner.getJob() != originalRequest.job() || !budget.canStartSubmission()) {
+                return circuits;
             }
-            // Give an upgraded provider first chance at dependency circuits. Otherwise ask the real provider for
-            // the whole count before applying physical-machine copy limits or sharing it among probe targets.
-            for (var provider : counted) {
-                if (budget.remainingScaled() <= 0 || !budget.canStartSubmission()) break;
-                if (owner.getJob() != originalRequest.job() || originalRequest.job().suspended) return Result.none();
-                if (provider.isBusy()) {
-                    rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
-                    continue;
-                }
-                var live = withAllowedCrafts(
-                    originalRequest,
-                    Math.min(originalRequest.allowedCrafts(), liveTaskRemaining(originalRequest)));
-                int submissionsBefore = budget.remainingScaled();
-                long accepted = processing.dispatchCircuitBatch(live, provider, energyService, () -> {
-                    budget.recordScaledProbe();
-                    markProviderAttempt.accept(provider);
-                });
-                if (accepted > 0) return Result.accepted(accepted, true);
-                if (originalRequest.job().suspended) return Result.none();
-                if (budget.remainingScaled() < submissionsBefore)
-                    rejectedReason = ECOProcessingPatternDispatcher.circuitRejectionReason(provider);
-            }
+            rejectedReason = circuits.scheduledReason();
             providers = fallback.iterator();
         }
-        long cappedLimit = dispatchLimit();
-        var request = withAllowedCrafts(originalRequest, Math.min(originalRequest.allowedCrafts(), cappedLimit));
-        double singlePower = CraftingCpuHelper.calculatePatternPower(originalRequest.inputs());
 
+        long cappedLimit = dispatchLimit();
+        var request = originalRequest.withAllowedCrafts(Math.min(originalRequest.allowedCrafts(), cappedLimit));
+        double singlePower = CraftingCpuHelper.calculatePatternPower(originalRequest.inputs());
         long remainingCrafts = request.allowedCrafts();
         long totalAccepted = 0L;
         boolean firstProvider = true;
         while (true) {
-            if (providers != traversal && !firstProvider && !budget.hasTime()) break;
+            if (providers != traversal && !firstProvider && !budget.hasTime()) {
+                break;
+            }
             firstProvider = false;
             remainingCrafts = Math.min(remainingCrafts, liveTaskRemaining(request));
-            if (remainingCrafts <= 0L || request.job().suspended
-                || owner.getJob() != request.job()
-                || !providers.hasNext()
-                || !budget.canStartSubmission()) break;
+            if (remainingCrafts <= 0L
+                    || request.job().suspended
+                    || owner.getJob() != request.job()
+                    || !providers.hasNext()
+                    || !budget.canStartSubmission()) {
+                break;
+            }
+
             var provider = providers.next();
-            var liveRequest = withAllowedCrafts(request, remainingCrafts);
+            var liveRequest = request.withAllowedCrafts(remainingCrafts);
             var feedback = traversal.feedback(provider);
             boolean blocking = NativeProviderAdapters.isEnabled(provider);
             if (totalAccepted == 0L && !blocking && liveRequest.job().exactOrder) {
-                var exact = cappedLimit == Long.MAX_VALUE
-                    ? fastPath.tryExactDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt)
-                    : fastPath.tryExactDispatch(
-                        liveRequest,
-                        provider,
-                        singlePower,
-                        energyService,
-                        markProviderAttempt,
-                        cappedLimit);
-                if (exact != null) return Result
-                    .accepted(cn.dancingsnow.neoecoae.crafting.adapter.ae2.ECOExactCraftingPlan.bounded(exact), true);
-                if (liveRequest.job().suspended || !budget.canStartSubmission()) return Result.none();
+                var exact = fastPath.tryExactDispatch(
+                        liveRequest, provider,
+                        singlePower, energyService,
+                        markProviderAttempt, cappedLimit
+                );
+                if (exact != null) {
+                    return Result.accepted(ECOExactCraftingPlan.bounded(exact), true);
+                }
+                if (liveRequest.job().suspended || !budget.canStartSubmission()) {
+                    return Result.none();
+                }
             }
 
-            // Blocking media join the scaled lane too; eligibility still excludes known crafting locks.
-            boolean scaledProvider = processing
-                .supportsScaledDispatchCached(liveRequest, provider, feedback, budget.tick());
+            // Blocking media may scale when the native transport permits it.
+            boolean scaledProvider = processing.supportsScaledDispatchCached(
+                    liveRequest, provider, feedback, budget.tick()
+            );
             if (scaledProvider) {
                 int submissions = budget.remainingScaled();
                 if (submissions == 0) {
-                    // Exhausted submissions pause this pattern until the next tick; the provider did not fail.
                     continue;
                 }
-                if (!feedback.ramp(provider, liveRequest.pattern())
-                    .canFallback(budget.tick())) continue;
-                if (feedback.ramp(provider, liveRequest.pattern())
-                    .canDispatch(budget.tick())) {
+                var ramp = feedback.ramp(provider, liveRequest.pattern());
+                if (!ramp.canFallback(budget.tick())) {
+                    continue;
+                }
+                if (ramp.canDispatch(budget.tick())) {
                     var planning = ECOBatchDispatchPlanning.prepare(liveRequest, provider);
                     long dispatchable = remainingCrafts;
                     if (dispatchable > 1 && traversal.hasUninspectedProviders()) {
-                        // Split the stock and power actually available now, not the unfilled order. Do not apply
-                        // this provider's transport cap to the whole pool; every chunk checks its own limits.
-                        var supply = planning
-                            .plan(Long.MAX_VALUE, dispatchable, singlePower, energyService, ECOBatchMode.LINEAR);
+                        // Share current stock and power before applying transport limits to individual receivers.
+                        var supply = planning.plan(
+                                Long.MAX_VALUE, dispatchable,
+                                singlePower, energyService, ECOBatchMode.LINEAR
+                        );
                         dispatchable = supply == null ? 0L : supply.craftCount();
                     }
-                    // Do not turn a legal multi-copy submission into forbidden singles, or reserve shares for
-                    // providers that cannot receive a submission this tick.
-                    long maxReceivers = Math
-                        .min(submissions, budget.canAttemptOrdinary() ? dispatchable : dispatchable / 2);
+
+                    // Each receiver needs at least two copies when the single-push budget is exhausted.
+                    long availableShares = budget.canAttemptOrdinary() ? dispatchable : dispatchable / 2;
+                    long maxReceivers = Math.min(submissions, availableShares);
                     long receivers = traversal.sharingProviders(
-                        maxReceivers,
-                        peer -> processing.canVisitScaled(liveRequest, peer, traversal.feedback(peer), budget));
+                            maxReceivers,
+                            peer -> processing.canVisitScaled(liveRequest, peer, traversal.feedback(peer), budget)
+                    );
                     long visitShare = JdkCompat.ceilDiv(dispatchable, receivers);
-                    var scaledProcessingResult = processing.tryScaledDispatch(
-                        liveRequest,
-                        provider,
-                        planning,
-                        visitShare,
-                        feedback,
-                        budget,
-                        singlePower,
-                        energyService,
-                        markProviderAttempt,
-                        normalPush);
-                    if (scaledProcessingResult != null && scaledProcessingResult.acceptedCrafts() > 0L) {
-                        liveRequest.job()
-                            .clearSingleProcessingReason(liveRequest.pattern());
-                        long accepted = scaledProcessingResult.acceptedCrafts();
+                    long accepted = processing.tryScaledDispatch(
+                            liveRequest, provider,
+                            planning, visitShare,
+                            feedback, budget,
+                            singlePower, energyService,
+                            markProviderAttempt, normalPush
+                    );
+                    if (accepted > 0L) {
+                        liveRequest.job().clearSingleProcessingReason(liveRequest.pattern());
                         totalAccepted += accepted;
                         remainingCrafts = dispatchable - accepted;
                         continue;
@@ -220,17 +259,15 @@ final class ECOCraftingProviderDispatcher {
                     }
                     if (provider instanceof NativeCraftingProvider nativeProvider) {
                         var reason = nativeProvider.scheduledReason();
-                        if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
+                        if (reason != ScheduledReason.UNDEFINED) {
+                            rejectedReason = reason;
+                        }
                     }
-                    // Refused because the target is occupied or locked: a one-copy push would be refused too.
-                    if (!feedback.ramp(provider, liveRequest.pattern())
-                        .canFallback(budget.tick()) || !budget.hasTime()) continue;
+                    // Only a settled refusal with an available target permits ordinary fallback.
+                    if (!ramp.canFallback(budget.tick()) || !budget.hasTime()) {
+                        continue;
+                    }
                 }
-                // A scaled adapter is an optimization boundary. Its eligibility can be
-                // valid while the live target rejects the current offer (stale target,
-                // backpressure, or a version-specific transport mismatch). Do not let
-                // that rejection suppress AE2's ordinary one-copy transaction; otherwise
-                // an overloaded provider becomes completely undispatchable.
             }
 
             if (totalAccepted > 0L) {
@@ -238,100 +275,82 @@ final class ECOCraftingProviderDispatcher {
             }
 
             var fastResult = blocking ? null
-                : fastPath.tryDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt);
+                    : fastPath.tryDispatch(liveRequest, provider, singlePower, energyService, markProviderAttempt);
             if (fastResult != null) {
                 return Result.accepted(fastResult.acceptedCrafts(), true);
             }
-            if (liveRequest.job().suspended || !budget.canStartSubmission()) return Result.none();
-
-            var parallelResult = blocking ? null
-                : tryDispatchOrdinaryBatch(
-                    liveRequest,
-                    provider,
-                    singlePower,
-                    energyService,
-                    budget,
-                    markProviderAttempt);
-            if (parallelResult != null) {
-                liveRequest.job()
-                    .clearSingleProcessingReason(liveRequest.pattern());
-                return parallelResult;
+            if (liveRequest.job().suspended || !budget.canStartSubmission()) {
+                return Result.none();
             }
 
-            // A batch is an optional optimization. If it is unavailable, rejected, or dynamically ambiguous,
-            // the same provider still receives the normal one-copy fallback.
-            if (!budget.canStartSubmission() || !budget.canAttemptOrdinary()
-                || !feedback.singles.canSubmitSingle(budget.tick())) {
+            if (!blocking) {
+                var parallelResult = tryDispatchOrdinaryBatch(
+                        liveRequest, provider,
+                        singlePower, energyService,
+                        budget, markProviderAttempt
+                );
+                if (parallelResult != null) {
+                    liveRequest.job().clearSingleProcessingReason(liveRequest.pattern());
+                    return parallelResult;
+                }
+            }
+
+            if (!budget.canStartSubmission()
+                    || !budget.canAttemptOrdinary()
+                    || !feedback.singles.canSubmitSingle(budget.tick())) {
                 continue;
             }
 
-            var plan = ECOBatchDispatchPlanning
-                .plan(liveRequest, provider, 1, 1, singlePower, energyService, ECOBatchMode.SINGLE);
-            if (plan == null) continue;
+            var plan = ECOBatchDispatchPlanning.plan(
+                    liveRequest, provider,
+                    1, 1,
+                    singlePower, energyService, ECOBatchMode.SINGLE
+            );
+            if (plan == null || scaledProvider && budget.remainingScaled() == 0) {
+                continue;
+            }
 
-            if (scaledProvider && budget.remainingScaled() == 0) continue;
             boolean[] submitted = { false };
-            ECOBatchAdmission admission;
-            try {
-                admission = ECOBatchExecutor.execute(
-                    plan,
-                    liveRequest.inputs(),
-                    liveRequest.outputs(),
-                    liveRequest.remainders(),
-                    liveRequest.inventory(),
-                    liveRequest.level(),
-                    liveRequest.job().link.getCraftingID(),
-                    () -> energyTransaction.reserve(energyService, singlePower, plan.craftCount()),
+            Runnable acceptedSingle = () -> feedback.singles.acceptedSingle(
+                    !(provider instanceof NativeCraftingProvider nativeProvider)
+                            || (!nativeProvider.isSinglePushPerVisit()
+                                    && nativeProvider.isScaledProcessingFullyInserted())
+            );
+            var admission = linear.execute(
+                    liveRequest, provider, plan,
+                    singlePower, energyService,
+                    ECOLinearBatchDispatch.Path.ORDINARY,
                     batch -> {
                         markProviderAttempt.accept(provider);
                         budget.recordNormalProbe();
-                        if (scaledProvider) budget.recordScaledProbe();
-                        var single = new ECOCraftingDispatchRequest(
-                            liveRequest.job(),
-                            liveRequest.candidate(),
-                            batch.identity()
-                                .originalPattern(),
-                            batch.inputCounters(),
-                            batch.outputCounter(),
-                            batch.remainderCounter(),
-                            batch.craftCount(),
-                            liveRequest.inventory(),
-                            liveRequest.level());
+                        if (scaledProvider) {
+                            budget.recordScaledProbe();
+                        }
+                        var single = liveRequest.forSubmission(batch.identity().originalPattern(), batch);
                         submitted[0] = true;
-                        return normalPush.push(single, provider) ? ECOBatchAdmission.accepted(1, false)
-                            : ECOBatchAdmission.rejected();
-                    });
-            } catch (ECOIndeterminateBatchException failure) {
-                failAmbiguousDispatch(liveRequest, "ordinary");
+                        return normalPush.push(single, provider)
+                                ? ECOBatchAdmission.accepted(1, false)
+                                : ECOBatchAdmission.rejected();
+                    },
+                    acceptedSingle
+            );
+            if (admission.status() == ECOBatchAdmission.Status.INDETERMINATE) {
                 return Result.none();
-            } catch (RuntimeException failure) {
-                accounting.failPermanently(liveRequest, "ORDINARY_BATCH_SETTLEMENT_FAILURE");
-                throw failure;
             }
-            if (admission.status() != ECOBatchAdmission.Status.ACCEPTED) {
+            if (admission.status() == ECOBatchAdmission.Status.REJECTED) {
                 if (submitted[0]) {
-                    feedback.singles
-                        .rejectedSingle(blocking || ECOProcessingPatternDispatcher.temporarilyUnavailable(provider));
+                    boolean busy = blocking || ECOProcessingPatternDispatcher.temporarilyUnavailable(provider);
+                    feedback.singles.rejectedSingle(busy);
                     if (provider instanceof NativeCraftingProvider nativeProvider) {
                         var reason = nativeProvider.scheduledReason();
-                        if (reason != appeng.util.ScheduledReason.UNDEFINED) rejectedReason = reason;
+                        if (reason != ScheduledReason.UNDEFINED) {
+                            rejectedReason = reason;
+                        }
                     }
                 }
                 continue;
             }
-            try {
-                accounting.apply(
-                    liveRequest,
-                    ECOCraftingDispatchResult.single(liveRequest.outputs(), liveRequest.remainders()),
-                    () -> feedback.singles.acceptedSingle(
-                        !(provider instanceof NativeCraftingProvider nativeProvider)
-                            || (!nativeProvider.isSinglePushPerVisit()
-                                && nativeProvider.isScaledProcessingFullyInserted())),
-                    provider);
-            } catch (RuntimeException failure) {
-                accounting.failPermanently(liveRequest, "POST_ACCEPT_ORDINARY_ACCOUNTING_FAILURE");
-                throw failure;
-            }
+
             if (provider instanceof NativeCraftingProvider nativeProvider) {
                 ProgrammableHatchCrafting.completeAcceptedPush(nativeProvider.nativeMedium());
                 if (liveRequest.pattern() instanceof NativePatternDetails nativePattern
@@ -353,9 +372,14 @@ final class ECOCraftingProviderDispatcher {
      * FastPath cache or any FastPath recipe proof; the provider validates the complete scaled input contract.
      */
     @Nullable
-    private Result tryDispatchOrdinaryBatch(ECOCraftingDispatchRequest request, ICraftingProvider provider,
-        double singlePower, IEnergyGrid energyService, ECOCraftingDispatchBudget budget,
-        Consumer<ICraftingProvider> markProviderAttempt) {
+    private Result tryDispatchOrdinaryBatch(
+            ECOCraftingDispatchRequest request,
+            ICraftingProvider provider,
+            double singlePower,
+            IEnergyGrid energyService,
+            ECOCraftingDispatchBudget budget,
+            Consumer<ICraftingProvider> markProviderAttempt
+    ) {
         if (!(provider instanceof ECOParallelCraftingProvider parallelProvider)) {
             return null;
         }
@@ -366,60 +390,47 @@ final class ECOCraftingProviderDispatcher {
         } catch (RuntimeException unavailable) {
             return null;
         }
-        var plan = ECOBatchDispatchPlanning
-            .plan(request, provider, providerCapacity, Long.MAX_VALUE, singlePower, energyService, ECOBatchMode.LINEAR);
-        if (plan == null) return null;
-        boolean single = plan.craftCount() == 1;
-        if (single && !budget.canAttemptOrdinary()) return null;
-        ECOBatchAdmission admission;
-        try {
-            admission = ECOBatchExecutor.execute(
-                plan,
-                request.inputs(),
-                request.outputs(),
-                request.remainders(),
-                request.inventory(),
-                request.level(),
-                request.job().link.getCraftingID(),
-                () -> energyTransaction.reserve(energyService, singlePower, plan.craftCount()),
-                batch -> {
-                    markProviderAttempt.accept(provider);
-                    if (single) budget.recordNormalProbe();
-                    return parallelProvider.eco$pushPatternBatch(
-                        batch.identity()
-                            .originalPattern(),
-                        batch.inputCounters(),
-                        batch.craftCount(),
-                        batch.jobId()) ? ECOBatchAdmission.accepted(batch.craftCount(), false)
-                            : ECOBatchAdmission.rejected();
-                });
-        } catch (ECOIndeterminateBatchException failure) {
-            failAmbiguousDispatch(request, "parallel");
-            return Result.none();
-        } catch (RuntimeException failure) {
-            accounting.failPermanently(request, "PARALLEL_BATCH_SETTLEMENT_FAILURE");
-            throw failure;
-        }
-        if (admission.status() != ECOBatchAdmission.Status.ACCEPTED) {
+        var plan = ECOBatchDispatchPlanning.plan(
+                request, provider,
+                providerCapacity, Long.MAX_VALUE,
+                singlePower, energyService, ECOBatchMode.LINEAR
+        );
+        if (plan == null) {
             return null;
         }
-        long accepted = admission.acceptedCrafts();
-        var result = ECOCraftingDispatchResult.batch(
-            accepted,
-            ECOBatchCraftingHelper.multiply(ECOFastPathStacks.copyCounter(request.outputs()), accepted),
-            ECOBatchCraftingHelper.multiply(ECOFastPathStacks.copyCounter(request.remainders()), accepted));
-        try {
-            accounting.apply(request, result, () -> {}, provider);
-        } catch (RuntimeException failure) {
-            accounting.failPermanently(request, "POST_ACCEPT_PARALLEL_ACCOUNTING_FAILURE");
-            throw failure;
+        boolean single = plan.craftCount() == 1;
+        if (single && !budget.canAttemptOrdinary()) {
+            return null;
         }
-        return Result.accepted(accepted, false);
-    }
 
-    private void failAmbiguousDispatch(ECOCraftingDispatchRequest request, String path) {
-        String reason = "AMBIGUOUS_" + path.toUpperCase(java.util.Locale.ROOT) + "_PROVIDER_OWNERSHIP";
-        accounting.failPermanently(request, reason);
+        var admission = linear.execute(
+                request, provider, plan,
+                singlePower, energyService,
+                ECOLinearBatchDispatch.Path.PARALLEL,
+                batch -> {
+                    markProviderAttempt.accept(provider);
+                    if (single) {
+                        budget.recordNormalProbe();
+                    }
+                    boolean accepted = parallelProvider.eco$pushPatternBatch(
+                            batch.identity().originalPattern(),
+                            batch.inputCounters(),
+                            batch.craftCount(),
+                            batch.jobId()
+                    );
+                    return accepted
+                            ? ECOBatchAdmission.accepted(batch.craftCount(), false)
+                            : ECOBatchAdmission.rejected();
+                },
+                () -> {}
+        );
+        if (admission.status() == ECOBatchAdmission.Status.INDETERMINATE) {
+            return Result.none();
+        }
+        if (admission.status() == ECOBatchAdmission.Status.REJECTED) {
+            return null;
+        }
+        return Result.accepted(admission.acceptedCrafts(), false);
     }
 
     @FunctionalInterface
@@ -429,8 +440,12 @@ final class ECOCraftingProviderDispatcher {
     }
 
     @com.github.bsideup.jabel.Desugar
-    record Result(long acceptedCrafts, boolean accepted, boolean fastPath,
-        @Nullable appeng.util.ScheduledReason scheduledReason) {
+    record Result(
+            long acceptedCrafts,
+            boolean accepted,
+            boolean fastPath,
+            @Nullable ScheduledReason scheduledReason
+    ) {
 
         static Result accepted(long count, boolean fastPath) {
             return new Result(count, true, fastPath, null);
@@ -440,7 +455,7 @@ final class ECOCraftingProviderDispatcher {
             return new Result(0L, false, false, null);
         }
 
-        static Result none(@Nullable appeng.util.ScheduledReason scheduledReason) {
+        static Result none(@Nullable ScheduledReason scheduledReason) {
             return new Result(0L, false, false, scheduledReason);
         }
     }

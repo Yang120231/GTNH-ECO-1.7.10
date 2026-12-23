@@ -30,17 +30,16 @@ final class ECOCraftingFastPathDispatcher {
         return ECOFastPathFacade.supports(provider);
     }
 
+    /** Long.MAX_VALUE leaves the full arbitrary-precision task allowance available. */
     @Nullable
-    java.math.BigInteger tryExactDispatch(ECOCraftingDispatchRequest request, ICraftingProvider provider,
-        double singlePower, IEnergyGrid energyService, Consumer<ICraftingProvider> recordAttempt) {
-        return tryExactDispatch(request, provider, singlePower, energyService, recordAttempt, null);
-    }
-
-    /** {@code dispatchLimit} caps one exact dispatch when smart doubling is off, as in 1.21. */
-    @Nullable
-    java.math.BigInteger tryExactDispatch(ECOCraftingDispatchRequest request, ICraftingProvider provider,
-        double singlePower, IEnergyGrid energyService, Consumer<ICraftingProvider> recordAttempt,
-        @Nullable Long dispatchLimit) {
+    java.math.BigInteger tryExactDispatch(
+            ECOCraftingDispatchRequest request,
+            ICraftingProvider provider,
+            double singlePower,
+            IEnergyGrid energyService,
+            Consumer<ICraftingProvider> recordAttempt,
+            long dispatchLimit
+    ) {
         if (!request.job().exactOrder
             || !(request.inventory() instanceof cn.dancingsnow.neoecoae.api.me.bigorder.ECOExactInventory inventory)) {
             return null;
@@ -49,13 +48,17 @@ final class ECOCraftingFastPathDispatcher {
         if (target == null) {
             return null;
         }
-        var initialRequest = request.job().tasks.get(request.pattern())
-            .remainingExact();
-        var requested = dispatchLimit == null ? initialRequest
-            : initialRequest.min(java.math.BigInteger.valueOf(dispatchLimit));
+        var requested = request.job().tasks.get(request.pattern()).remainingExact();
+        if (dispatchLimit != Long.MAX_VALUE) {
+            requested = requested.min(java.math.BigInteger.valueOf(dispatchLimit));
+        }
         var runtime = request.job().executionRuntime;
-        if (runtime != null) requested = runtime.exactAllowance(request.candidate(), requested);
-        if (!Double.isFinite(singlePower) || singlePower < 0) return null;
+        if (runtime != null) {
+            requested = runtime.exactAllowance(request.candidate(), requested);
+        }
+        if (!Double.isFinite(singlePower) || singlePower < 0) {
+            return null;
+        }
         if (singlePower > 0) {
             requested = cn.dancingsnow.neoecoae.crafting.execution.fastpath.ECOBatchCraftingHelper.maxAffordableCrafts(
                 singlePower,

@@ -76,9 +76,14 @@ public final class ECOFastPathStacks {
     private ECOFastPathStacks() {}
 
     public static List<GenericStack> copyCounter(KeyCounter counter) {
-        // copySorted only reads the counter and builds fresh GenericStacks, so no intermediate KeyCounter copy
-        // is needed to keep the returned list independent of the caller's counter.
-        return counter == null ? cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf() : copySorted(counter);
+        return copyCounter(counter, 1L);
+    }
+
+    public static List<GenericStack> copyCounter(KeyCounter counter, long copies) {
+        if (counter == null || copies <= 0L) {
+            return cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.listOf();
+        }
+        return copySorted(counter, copies);
     }
 
     public static List<GenericStack> copyCounters(KeyCounter[] counters) {
@@ -90,7 +95,7 @@ public final class ECOFastPathStacks {
                 }
             }
         }
-        return copySorted(copy);
+        return copySorted(copy, 1L);
     }
 
     public static Optional<List<GenericStack>> fromItemStack(ItemStack stack) {
@@ -116,7 +121,7 @@ public final class ECOFastPathStacks {
             }
             counter.add(genericStack.what(), genericStack.amount());
         }
-        return Optional.of(copySorted(counter));
+        return Optional.of(copySorted(counter, 1L));
     }
 
     public static Optional<ItemStack> toSingleItemStack(List<GenericStack> stacks) {
@@ -283,16 +288,15 @@ public final class ECOFastPathStacks {
         }
     }
 
-    private static List<GenericStack> copySorted(KeyCounter counter) {
+    private static List<GenericStack> copySorted(KeyCounter counter, long copies) {
         // Decorate-sort-undecorate: keySortId concatenates strings, so computing it once per entry instead of
         // once per comparison removes O(n log n) throwaway strings from every dispatch.
         List<SortableStack> sortable = new ArrayList<>();
         for (Object2LongMap.Entry<AEKey> entry : counter) {
             if (entry.getLongValue() > 0) {
-                sortable.add(
-                    new SortableStack(
-                        keySortId(entry.getKey()),
-                        new GenericStack(entry.getKey(), entry.getLongValue())));
+                long amount = Math.multiplyExact(entry.getLongValue(), copies);
+                var stack = new GenericStack(entry.getKey(), amount);
+                sortable.add(new SortableStack(keySortId(entry.getKey()), stack));
             }
         }
         sortable.sort(SORTABLE_ORDER);
