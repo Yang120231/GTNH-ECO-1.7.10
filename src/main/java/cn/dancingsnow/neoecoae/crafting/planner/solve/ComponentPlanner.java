@@ -25,6 +25,8 @@ import cn.dancingsnow.neoecoae.crafting.planner.cycle.CycleSolver;
 import cn.dancingsnow.neoecoae.crafting.planner.graph.CondensationGraph;
 import cn.dancingsnow.neoecoae.crafting.planner.graph.CraftingGraphBuilder;
 import cn.dancingsnow.neoecoae.crafting.planner.graph.CycleStructure;
+import cn.dancingsnow.neoecoae.crafting.planner.provenance.ExecutionProvenance;
+import cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialDemand;
 import cn.dancingsnow.neoecoae.crafting.planner.result.ComponentPlanningResult;
 import cn.dancingsnow.neoecoae.crafting.planner.result.CycleDiagnostic;
 import cn.dancingsnow.neoecoae.crafting.planner.result.CycleExecutionDisposition;
@@ -306,6 +308,7 @@ public final class ComponentPlanner {
         List<CycleDiagnostic> cycleDiagnostics = new ArrayList<>();
         Map<Integer, Map<AEKey, PlannerAmount>> delegatedCycleDemands = new LinkedHashMap<>();
         Map<AEKey, PlannerAmount> attributedCycleReservations = new LinkedHashMap<>();
+        Map<AEKey, PlannerAmount> cycleInputs = new LinkedHashMap<>();
         boolean unresolvedCycle = false;
 
         if (!activeSelection.acyclic()) {
@@ -635,6 +638,9 @@ public final class ComponentPlanner {
                                     diagnostic = "Cycle/external-DAG transaction validation failed";
                                     unresolvedCycle = true;
                                 } else {
+                                    if (hasFirings) {
+                                        addCycleInputs(cycleInputs, cycle, cycleResult, cancellation);
+                                    }
                                     recordBorrowedSeeds(floors, snapshot, borrowedSeeds, acyclic.state());
                                     external.delegatedCycleDemands()
                                         .forEach((key, demand) -> {
@@ -653,8 +659,7 @@ public final class ComponentPlanner {
                                                     supplier.componentId(),
                                                     ignored -> new LinkedHashMap<>())
                                                 .merge(key, demand, PlannerAmount::add);
-                                            var boundary = cn.dancingsnow.neoecoae.crafting.planner.provenance.MaterialDemand
-                                                .boundary(cycle.componentId(), key, demand);
+                                            var boundary = MaterialDemand.boundary(cycle.componentId(), key, demand);
                                             acyclic.state().provenance.register(boundary);
                                             acyclic.state().provenance.allocate(
                                                 boundary,
@@ -795,8 +800,20 @@ public final class ComponentPlanner {
             if (stopAtFirstFailure && unresolvedCycle) break;
         }
 
+        var provenance = acyclic.state().executionProvenance();
+        if (!cycleInputs.isEmpty()) {
+            // Boundary reservations supply the inputs already counted by the committed cycle firings.
+            for (var demand : provenance.demands().values()) {
+                cancellation.checkpoint();
+                if (demand.kind() != MaterialDemand.Kind.CYCLE_BOUNDARY) {
+                    cycleInputs.merge(demand.key(), demand.amount(), PlannerAmount::add);
+                }
+            }
+            acyclic.state().recalculateBytes(cycleInputs);
+        }
+
         PlanningStatus status = routeStatus(acyclic, amountUnrepresentable, unresolvedCycle, componentResults);
-        validateProvenanceCoverage(network, acyclic.state(), componentResults, trace);
+        validateProvenanceCoverage(network, acyclic.state(), provenance, componentResults, trace);
         return new Outcome(
             status,
             acyclic.state(),
@@ -807,6 +824,27 @@ public final class ComponentPlanner {
                 .stream()
                 .map(c -> c.componentId())
                 .collect(JdkCompat.toList()));
+    }
+
+    private static void addCycleInputs(
+            Map<AEKey, PlannerAmount> inputs,
+            CycleComponent cycle,
+            CycleSolveResult result,
+            ECOCancellation cancellation
+    ) throws InterruptedException {
+        // A multi-output pattern can appear under several products of the same component.
+        Set<IPatternDetails> counted = new ObjectOpenHashSet<>();
+        for (var pattern : cycle.patterns()) {
+            cancellation.checkpoint();
+            var times = result.exactPatternTimes().get(pattern.details());
+            if (times == null || times.isZero() || !counted.add(pattern.details())) {
+                continue;
+            }
+            for (var input : pattern.inputs()) {
+                var amount = input.amountPerPattern().multiply(times);
+                inputs.merge(input.key(), amount, PlannerAmount::add);
+            }
+        }
     }
 
     @com.github.bsideup.jabel.Desugar
@@ -1733,8 +1771,13 @@ public final class ComponentPlanner {
         return -1;
     }
 
-    private static void validateProvenanceCoverage(CompiledNetwork network, SolveState state,
-        List<ComponentPlanningResult> components, ECOPlanTrace trace) {
+    private static void validateProvenanceCoverage(
+            CompiledNetwork network,
+            SolveState state,
+            ExecutionProvenance provenance,
+            List<ComponentPlanningResult> components,
+            ECOPlanTrace trace
+    ) {
         Set<String> reported = new LinkedHashSet<>();
         Set<IPatternDetails> cyclePatterns = components.stream()
             .filter(component -> component.type() == ComponentPlanningResult.Type.CYCLIC)
@@ -1742,7 +1785,6 @@ public final class ComponentPlanner {
                 component -> component.executionPatterns()
                     .stream())
             .collect(java.util.stream.Collectors.toSet());
-        var provenance = state.executionProvenance();
         for (List<CompiledPattern> candidates : network.producers()
             .values()) {
             for (CompiledPattern pattern : candidates) {
@@ -2037,10 +2079,7 @@ public final class ComponentPlanner {
     }
 
     static boolean hasPositiveFirings(CycleSolveResult result) {
-        return result != null && result.patternTimes()
-            .values()
-            .stream()
-            .anyMatch(count -> count > 0L);
+        return result != null && result.exactPatternTimes().values().stream().anyMatch(count -> count.signum() > 0);
     }
 
     private static ComponentPlanningResult.Status componentStatus(Map<AEKey, PlannerAmount> requiredOutputs,

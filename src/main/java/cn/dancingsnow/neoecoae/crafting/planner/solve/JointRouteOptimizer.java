@@ -94,8 +94,11 @@ public final class JointRouteOptimizer {
             }
             if (proposal == null) proposal = propose(network, inventory, amount, !completed, allowOrdered, bounded);
             if (proposal == null) return preferred;
-            if (preferred != null && preferred.status() == PlanningStatus.SUCCESS
-                && cost(proposal.state()).compareTo(cost(preferred.state())) >= 0) return preferred;
+            if (preferred != null
+                    && preferred.status() == PlanningStatus.SUCCESS
+                    && proposal.state().totalFirings().compareTo(preferred.state().totalFirings()) >= 0) {
+                return preferred;
+            }
             return proposal;
         } catch (ECOPlanningBudget.Exhausted exhausted) {
             budgetExhausted = true;
@@ -320,7 +323,7 @@ public final class JointRouteOptimizer {
         trace.addDiagnostic(
             new PlannerDiagnostic(
                 PlannerDiagnostic.Code.JOINT_ROUTE_OPTIMIZED,
-                "Joint exact-pattern plan verified; firings=" + cost(state)
+                "Joint exact-pattern plan verified; firings=" + state.totalFirings()
                     + " candidates="
                     + candidates.size()
                     + " retained="
@@ -551,11 +554,7 @@ public final class JointRouteOptimizer {
         var goal = MaterialDemand.goal(network.goal(), PlannerAmount.of(amount));
         state.provenance.register(goal);
         state.provenance.allocate(goal, goal.key(), new MaterialSource.CycleOutput(0), goal.amount());
-        state.bytes = PlannerAmount.of(demand.size())
-            .multiply(8)
-            .add(cost(state));
-        demand.forEach(
-            (key, count) -> state.bytes = state.bytes.add(PlannerAmount.stackBytes(count, key.getAmountPerByte())));
+        state.recalculateBytes(demand);
         if (!state.executionAmountIssues()
             .isEmpty()
             || ECOPlanMaterialValidator.firstDeficit(state, network.goal(), amount, inventory, network) != null)
@@ -582,7 +581,7 @@ public final class JointRouteOptimizer {
         trace.addDiagnostic(
             new PlannerDiagnostic(
                 PlannerDiagnostic.Code.JOINT_ROUTE_OPTIMIZED,
-                "Joint firing vector verified with ordered prefix; firings=" + cost(state)
+                "Joint firing vector verified with ordered prefix; firings=" + state.totalFirings()
                     + " steps="
                     + witness.executionPlan()
                         .size()));
@@ -936,18 +935,7 @@ public final class JointRouteOptimizer {
         state.provenance.register(goal);
         state.consumeCrafted(goal, goal.key(), goal.amount());
         state.demand.merge(goal.key(), goal.amount(), PlannerAmount::add);
-        state.bytes = PlannerAmount.of(state.demand.size())
-            .multiply(8L)
-            .add(cost(state));
-        state.demand.forEach(
-            (key, count) -> state.bytes = state.bytes.add(PlannerAmount.stackBytes(count, key.getAmountPerByte())));
+        state.recalculateBytes(state.demand);
         return state;
-    }
-
-    private static PlannerAmount cost(SolveState state) {
-        return state.plannerPatternTimes()
-            .values()
-            .stream()
-            .reduce(PlannerAmount.ZERO, PlannerAmount::add);
     }
 }
