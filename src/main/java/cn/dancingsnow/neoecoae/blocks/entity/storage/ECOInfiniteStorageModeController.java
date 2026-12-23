@@ -85,13 +85,12 @@ final class ECOInfiniteStorageModeController {
         try {
             if (componentsChanged) {
                 targetInfiniteMode = host.hasRequiredInfiniteComponents();
-                // Keep a completed exit latched until the components have actually been removed.
-                if (!targetInfiniteMode && !host.storageHostMode()
-                    .isInfiniteState()) {
-                    host.clearInfiniteExitRequest();
-                }
             }
             processMode();
+            // Quick-move can remove the components before the asynchronous restore finishes.
+            if (!targetInfiniteMode && host.isInfiniteExitRequested() && !host.storageHostMode().isInfiniteState()) {
+                host.clearInfiniteExitRequest();
+            }
         } finally {
             updating = false;
             syncModeChanges(previous);
@@ -130,7 +129,8 @@ final class ECOInfiniteStorageModeController {
             runMigrationStep();
             return;
         }
-        if (host.isFormedInfiniteMode() && host.isInfiniteExitRequested()) {
+        // Check the settled slot on the server tick. Slot limit probes temporarily clear it too.
+        if (host.isFormedInfiniteMode() && (!targetInfiniteMode || host.isInfiniteExitRequested())) {
             host.requestInfiniteExit();
             host.infiniteRestore()
                 .restoreInfiniteDomainToNormalStorageIfPossible();

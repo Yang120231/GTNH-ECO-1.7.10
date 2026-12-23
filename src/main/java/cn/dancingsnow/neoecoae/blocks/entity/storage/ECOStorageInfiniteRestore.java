@@ -539,7 +539,7 @@ final class ECOStorageInfiniteRestore {
             }
             // ItemHandlerSlot.getMaxStackSize() temporarily clears and restores the slot while
             // simulating a quick-move insertion. This setter must therefore remain side-effect-free;
-            // real removal is handled by extractItem(), which has the restoration guard.
+            // the host checks the final component count on its tick for quick-move removals.
             delegate.setStackInSlot(slot, stack);
         }
 
