@@ -96,10 +96,12 @@ public final class ECOStatefulBatchPlanner {
             ECOStatefulBatchCalculator.BatchContract statefulBatch = null;
             if (statefulCalculator == null) {
                 if (exactInputs) {
-                    for (var input : perCopy) requested = ECOExactInventory.amount(inventory, input.what())
-                        .divide(BigInteger.valueOf(input.amount()))
-                        .min(BigInteger.valueOf(requested))
-                        .longValueExact();
+                    requested = ECOExactBatchPlanner.limitByInventory(
+                            (ECOExactInventory) inventory,
+                            context,
+                            BigInteger.valueOf(requested),
+                            cn.dancingsnow.neoecoae.platform.jdk.JdkCompat.mapOf()
+                    ).longValueExact();
                 } else {
                     requested = ECOBatchCraftingHelper.maxCraftsFromInventory(inventory, perCopy, requested);
                 }

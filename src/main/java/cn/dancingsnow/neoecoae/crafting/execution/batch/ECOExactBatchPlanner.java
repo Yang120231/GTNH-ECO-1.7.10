@@ -20,13 +20,7 @@ public final class ECOExactBatchPlanner {
         ECOExactInventory inventory, BigInteger requested, Map<AEKey, Long> protectedSeeds) {
         if (!inventory.isEnabled() || requested.signum() <= 0) return null;
         var initialRequest = requested;
-        var unitInputs = ECOExactInventory.totals(context.inputItems(), BigInteger.ONE);
-        for (var input : unitInputs.entrySet()) {
-            var available = inventory.amount(input.getKey())
-                .subtract(BigInteger.valueOf(protectedSeeds.getOrDefault(input.getKey(), 0L)))
-                .max(BigInteger.ZERO);
-            requested = requested.min(available.divide(input.getValue()));
-        }
+        requested = limitByInventory(inventory, context, requested, protectedSeeds);
         requested = new ECOBatchPlanner().planExact(initialRequest, requested, initialRequest, initialRequest);
         if (requested.signum() <= 0) return null;
         var admission = provider.eco$prepareExactFastPath(context, requested);
@@ -41,6 +35,24 @@ public final class ECOExactBatchPlanner {
             ECOExactInventory.totals(context.inputItems(), admission.craftCount()),
             ECOExactInventory.totals(context.outputs(), admission.craftCount()),
             ECOExactInventory.totals(context.containerItems(), admission.craftCount()));
+    }
+
+    static BigInteger limitByInventory(
+            ECOExactInventory inventory,
+            ECOBatchDispatchContext context,
+            BigInteger requested,
+            Map<AEKey, Long> protectedSeeds
+    ) {
+        var unitInputs = ECOExactInventory.totals(context.inputItems(), BigInteger.ONE);
+        for (var input : unitInputs.entrySet()) {
+            long reserved = protectedSeeds.getOrDefault(input.getKey(), 0L);
+            var available = inventory.amount(input.getKey()).subtract(BigInteger.valueOf(reserved));
+            if (available.signum() <= 0) {
+                return BigInteger.ZERO;
+            }
+            requested = requested.min(available.divide(input.getValue()));
+        }
+        return requested;
     }
 
     public static final class PreparedBatch {
